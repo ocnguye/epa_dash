@@ -1,23 +1,13 @@
 import { NextRequest, NextResponse } from 'next/server';
-import mysql from 'mysql2/promise';
+import { pool } from '@/lib/db';
+import { requireUser, AuthError } from '@/lib/requireUser';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
-  let connection: mysql.Connection | null = null;
-
   try {
-    const username = req.cookies.get('username')?.value;
-    if (!username)
-      return NextResponse.json(
-        { success: false, message: "Not authenticated" },
-        { status: 401 }
-      );
-
-    connection = await mysql.createConnection({
-      host: process.env.AWS_RDS_HOST,
-      user: process.env.AWS_RDS_USER,
-      password: process.env.AWS_RDS_PWD || process.env.AWS_RDS_PASS,
-      database: process.env.AWS_RDS_DB || "powerscribe",
-    });
+    const me = await requireUser();
 
     // Parse optional score query param (1-4). If omitted, treat as ALL (null).
     const scoreParam = req.nextUrl.searchParams.get("score");
@@ -28,20 +18,7 @@ export async function GET(req: NextRequest) {
         { status: 400 }
       );
 
-    const [userRows] = await connection.execute(
-      `SELECT user_id, first_name, last_name FROM users WHERE username = ? LIMIT 1`,
-      [username]
-    );
-
-    if (!Array.isArray(userRows) || (userRows as any).length === 0)
-      return NextResponse.json(
-        { success: false, message: "User not found" },
-        { status: 404 }
-      );
-
-  const userId = Number((userRows as any)[0].user_id);
-  const firstName = (userRows as any)[0].first_name || '';
-  const lastName = (userRows as any)[0].last_name || '';
+    const userId = me.userId;
 
     const gb = (req.nextUrl.searchParams.get("groupBy") || "").toLowerCase();
 
@@ -69,30 +46,17 @@ export async function GET(req: NextRequest) {
     const whereClauses: string[] = ['u.user_id = ?', hasRprCond];
     const params: any[] = [];
 
-    // Decide whether the dataset itself should be restricted to the requested
-    // score. When score is provided we add the score condition to the WHERE
-    // clause and set disagree_count = COUNT(*) (since all rows are that score).
-    // When score is omitted we keep the broader dataset and compute disagree_count
-    // with SUM(CASE WHEN ... ) which requires the score placeholders.
+    // When score is provided the dataset is restricted to that score, so
+    // disagree_count = COUNT(*). Placeholder order follows the SQL text:
+    // SELECT-list placeholders (score omitted: none) come before WHERE ones.
     let sumExpr = `SUM(CASE WHEN ${scoreConditionSQL} THEN 1 ELSE 0 END) AS disagree_count`;
     if (score !== null) {
       whereClauses.push(scoreConditionSQL);
-      // When the WHERE clause lists `u.user_id = ?` first, the userId
-      // placeholder must appear before the score placeholders in the
-      // params array. Push userId first, then any score params.
-      params.push(userId);
-      // score params are used once (in WHERE)
-      params.push(...scoreParams);
-      // dataset restricted => disagree_count should equal COUNT(*)
+      params.push(userId, ...scoreParams);
       sumExpr = 'COUNT(*) AS disagree_count';
     } else {
-      // score omitted => SUM(...) used and score placeholders must be included
-      // before userId in params (so add them now)
-      if (scoreParams.length) params.push(...scoreParams);
+      params.push(userId);
     }
-
-  // If we didn't already push userId (score branch already did), push it now
-  if (score === null) params.push(userId);
 
     const sql = `
       SELECT
@@ -107,7 +71,7 @@ export async function GET(req: NextRequest) {
       LIMIT 100
     `;
 
-    const [rows] = await connection.execute(sql, params);
+    const [rows] = await pool.execute(sql, params);
 
     const groups = (rows as any[]).map((r) => {
       const total = Number(r.total_with_rpr) || 0;
@@ -124,12 +88,13 @@ export async function GET(req: NextRequest) {
 
     return NextResponse.json({ success: true, data: { groups } });
   } catch (err: any) {
+    if (err instanceof AuthError) {
+      return NextResponse.json({ success: false, message: err.message }, { status: err.status });
+    }
     console.error("RPR breakdown error", err);
     return NextResponse.json(
       { success: false, message: "Server error", error: err.message },
       { status: 500 }
     );
-  } finally {
-    if (connection) await connection.end();
   }
 }

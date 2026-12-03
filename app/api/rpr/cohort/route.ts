@@ -1,33 +1,21 @@
 import { NextRequest, NextResponse } from 'next/server';
-import mysql from 'mysql2/promise';
+import { pool } from '@/lib/db';
+import { requireUser, AuthError } from '@/lib/requireUser';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
   try {
-    const username = req.cookies.get('username')?.value;
-    if (!username) return NextResponse.json({ success: false, message: 'Not authenticated' }, { status: 401 });
-
-    const connection = await mysql.createConnection({
-      host: process.env.AWS_RDS_HOST,
-      user: process.env.AWS_RDS_USER,
-      password: process.env.AWS_RDS_PWD || process.env.AWS_RDS_PASS,
-      database: process.env.AWS_RDS_DB || 'powerscribe',
-    });
-
-    // find current user id and pgy
-    const [urows] = await connection.execute(`SELECT user_id, pgy FROM users WHERE username = ? LIMIT 1`, [username]);
-    if (!Array.isArray(urows) || (urows as any).length === 0) {
-      await connection.end();
-      return NextResponse.json({ success: false, message: 'User not found' }, { status: 404 });
-    }
-  const me = (urows as any)[0];
-  const meId = Number(me.user_id);
-  const myPgy = typeof me.pgy !== 'undefined' && me.pgy !== null ? Number(me.pgy) : null;
+    // requireUser already loaded id, username, name and pgy.
+    const authed = await requireUser();
+    const meId = Number(authed.userId);
+    const myPgy = authed.pgy;
 
     // Parse optional score query param (1-4). Default to 4 for backward compatibility.
     const scoreParam = req.nextUrl.searchParams.get('score');
     const score = scoreParam ? parseInt(scoreParam, 10) : 4;
     if (Number.isNaN(score) || score < 1 || score > 4) {
-      await connection.end();
       return NextResponse.json({ success: false, message: 'Invalid score parameter; must be 1,2,3 or 4' }, { status: 400 });
     }
 
@@ -67,7 +55,7 @@ export async function GET(req: NextRequest) {
        HAVING total_with_rpr > 0
        ORDER BY disagree_count DESC`;
     const perParams = monthParams;
-    const [perRows] = await connection.execute(perSql, perParams);
+    const [perRows] = await pool.execute(perSql, perParams);
 
     // Compute cohort (PGY6) and overall averages
     let cohortRows: any = [{ disagree_count: 0, total_with_rpr: 0 }];
@@ -79,7 +67,7 @@ export async function GET(req: NextRequest) {
          JOIN users u ON r.trainee_id = u.user_id
          WHERE ${hasRprCond} AND u.pgy = ? ${monthStartLiteral}`;
       const cohortParams = monthParams.length ? [myPgy, ...monthParams] : [myPgy];
-      const [cRows] = await connection.execute(cohortSql, cohortParams);
+      const [cRows] = await pool.execute(cohortSql, cohortParams);
       cohortRows = cRows as any;
     }
 
@@ -90,9 +78,29 @@ export async function GET(req: NextRequest) {
        FROM rpr_reports r
        WHERE ${hasRprCond} ${monthStartLiteral}`;
     const overallParams = monthParams;
-    const [overallRows] = await connection.execute(overallSql, overallParams);
+    const [overallRows] = await pool.execute(overallSql, overallParams);
 
-    await connection.end();
+
+    // This trainee's own counts. Same matching as the former /api/rpr/aggregate
+    // (id, "First Last" or username in trainee_id, or "First Last" in FIRST_RESIDENT),
+    // kept so the Compare card's numbers don't change. It differs from the strict
+    // trainee_id join used for the per-trainee points above.
+    const firstName = authed.firstName || '';
+    const lastName = authed.lastName || '';
+    const [tRows] = await pool.execute(
+      `SELECT
+         COUNT(*) AS total_with_rpr,
+         SUM(CASE WHEN ${rprCond} THEN 1 ELSE 0 END) AS disagree_count
+       FROM rpr_reports r
+       WHERE (
+         r.trainee_id = ?
+         OR r.trainee_id = CONCAT(?, ' ', ?)
+         OR r.trainee_id = ?
+         OR r.FIRST_RESIDENT = CONCAT(?, ' ', ?)
+       )
+       AND ${hasRprCond} ${monthStartLiteral}`,
+      [meId, firstName, lastName, authed.username, firstName, lastName, ...monthParams]
+    );
 
     const per = (perRows as any[]) || [];
     const cohort = ((cohortRows as any[])[0]) || { disagree_count: 0, total_with_rpr: 0 };
@@ -116,9 +124,28 @@ export async function GET(req: NextRequest) {
     const cohort_percent = (Number(cohort.total_with_rpr) || 0) > 0 ? Number(((Number(cohort.disagree_count) || 0) / Number(cohort.total_with_rpr) * 100).toFixed(2)) : 0;
     const overall_percent = (Number(overall.total_with_rpr) || 0) > 0 ? Number(((Number(overall.disagree_count) || 0) / Number(overall.total_with_rpr) * 100).toFixed(2)) : 0;
 
-    return NextResponse.json({ success: true, data: { cohort_percent, overall_percent, trainees } });
+    const counts = (row: any) => {
+      const total = Number(row?.total_with_rpr) || 0;
+      const disagree = Number(row?.disagree_count) || 0;
+      return { total_with_rpr: total, disagree_count: disagree, disagree_percent: total > 0 ? Number((disagree / total * 100).toFixed(2)) : 0 };
+    };
+
+    return NextResponse.json({
+      success: true,
+      data: {
+        cohort_percent,
+        overall_percent,
+        trainees,
+        // Used by the Compare card (formerly a separate /api/rpr/aggregate request).
+        trainee: counts((tRows as any[])[0]),
+        overall: counts(overall),
+      },
+    });
   } catch (err) {
+    if (err instanceof AuthError) {
+      return NextResponse.json({ success: false, message: err.message }, { status: err.status });
+    }
     console.error('RPR cohort error', err);
-    return NextResponse.json({ success: false, message: 'Server error', error: (err as Error).message }, { status: 500 });
+    return NextResponse.json({ success: false, message: 'Server error' }, { status: 500 });
   }
 }

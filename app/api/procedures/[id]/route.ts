@@ -1,91 +1,102 @@
 import { NextRequest, NextResponse } from 'next/server';
-import mysql from 'mysql2/promise';
-import { requireUser } from '@/lib/requireUser';
+import { pool } from '@/lib/db';
+import { requireUser, AuthError } from '@/lib/requireUser';
 
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
+
+const ALLOWED_STATUSES = ['not_required', 'feedback_requested', 'discussed'];
+
+// PATCH /api/procedures/:reportId  { status, notes? }
+// Sets the feedback status for a report the signed-in trainee was on, and
+// returns that trainee's updated feedback counts so the dashboard can refresh
+// its stats without reloading /api/dashboard.
 export async function PATCH(
     request: NextRequest,
     { params }: { params: Promise<{ id: string }> }
 ) {
+    let me;
     try {
-        const { status, notes } = await request.json();
-        const { id } = await params;
-        const reportId = id;
-
-        // Validate status
-        const allowedStatuses = ['not_required', 'feedback_requested', 'discussed'];
-        if (!allowedStatuses.includes(status)) {
-            return NextResponse.json({ error: 'Invalid status' }, { status: 400 });
+        me = await requireUser(['trainee']);
+    } catch (err) {
+        if (err instanceof AuthError) {
+            return NextResponse.json({ error: err.message }, { status: err.status });
         }
-
-        const connection = await mysql.createConnection({
-            host: process.env.AWS_RDS_HOST,
-            user: process.env.AWS_RDS_USER,
-            password: process.env.AWS_RDS_PWD,
-            // Use configured DB (default to 'powerscribe') so this route can point at the real data DB
-            database: process.env.AWS_RDS_DB || 'powerscribe',
-        });
-
-        // Authenticate user from cookie (used as requested_by)
-        const me = await requireUser(['trainee']);
-
-        const [userRows] = await connection.execute(
-            'SELECT user_id FROM users WHERE username = ?',
-            [me.username]
-        );
-        const user = Array.isArray(userRows) && userRows[0] ? (userRows as any)[0] : null;
-        const requestedBy = user ? Number(user.user_id) : null;
-
-        // Start transaction to make updates atomic
-        await connection.beginTransaction();
-        try {
-            let affectedTotal = 0;
-            if (status === 'feedback_requested') {
-                // Create or update a triad row for every trainee x attending for this report
-                const [res] = await connection.execute(
-                    `INSERT INTO feedback_requests (report_id, trainee_user_id, attending_user_id, status, requested_by, notes)
-                     SELECT rp_t.report_id, rp_t.user_id, rp_a.user_id, ?, ?, ?
-                     FROM report_participants rp_t
-                     JOIN report_participants rp_a ON rp_t.report_id = rp_a.report_id
-                     WHERE rp_t.role = 'trainee' AND rp_a.role = 'attending' AND rp_t.report_id = ?
-                     ON DUPLICATE KEY UPDATE
-                       status = VALUES(status),
-                       requested_by = VALUES(requested_by),
-                       notes = COALESCE(VALUES(notes), notes),
-                       updated_at = NOW()`,
-                    [status, requestedBy, notes || null, reportId]
-                );
-                affectedTotal = (res as any).affectedRows || 0;
-            } else if (status === 'discussed') {
-                // Mark the report as discussed for all triads so all participants see the change
-                const [res] = await connection.execute(
-                    'UPDATE feedback_requests SET status = ?, updated_at = NOW() WHERE report_id = ?',
-                    [status, reportId]
-                );
-                const affected = (res as any).affectedRows || 0;
-                affectedTotal = affected;
-            } else if (status === 'not_required') {
-                // Clear or reset triads for this report
-                const [res] = await connection.execute(
-                    'UPDATE feedback_requests SET status = ?, updated_at = NOW() WHERE report_id = ?',
-                    [status, reportId]
-                );
-                affectedTotal = (res as any).affectedRows || 0;
-            }
-
-            await connection.commit();
-            // For debugging: include which DB and how many rows were affected
-            const dbName = process.env.AWS_RDS_DB || 'powerscribe';
-            const dbHost = process.env.AWS_RDS_HOST || '';
-            await connection.end();
-            return NextResponse.json({ success: true, affectedRows: affectedTotal, database: dbName, host: dbHost });
-        } catch (err) {
-            await connection.rollback();
-            await connection.end();
-            console.error('Feedback update error:', err);
-            return NextResponse.json({ error: 'Failed to update feedback' }, { status: 500 });
-        }
-    } catch (error) {
-        console.error('Status update error:', error);
+        console.error('Status update auth error:', err);
         return NextResponse.json({ error: 'Failed to update status' }, { status: 500 });
+    }
+
+    const { status, notes } = await request.json().catch(() => ({}));
+    const { id } = await params;
+    const reportId = Number(id);
+    if (!Number.isInteger(reportId) || reportId <= 0) {
+        return NextResponse.json({ error: 'Invalid report id' }, { status: 400 });
+    }
+    if (!ALLOWED_STATUSES.includes(status)) {
+        return NextResponse.json({ error: 'Invalid status' }, { status: 400 });
+    }
+
+    // A trainee may only change feedback on a report they were a trainee on.
+    const [onReport] = await pool.execute(
+        `SELECT 1 FROM report_participants
+         WHERE report_id = ? AND user_id = ? AND role = 'trainee' LIMIT 1`,
+        [reportId, me.userId]
+    );
+    if ((onReport as any[]).length === 0) {
+        return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
+    }
+
+    const connection = await pool.getConnection();
+    try {
+        await connection.beginTransaction();
+        let affectedTotal = 0;
+        if (status === 'feedback_requested') {
+            // Create or update a triad row for every trainee x attending on this report
+            const [res] = await connection.execute(
+                `INSERT INTO feedback_requests (report_id, trainee_user_id, attending_user_id, status, requested_by, notes)
+                 SELECT rp_t.report_id, rp_t.user_id, rp_a.user_id, ?, ?, ?
+                 FROM report_participants rp_t
+                 JOIN report_participants rp_a ON rp_t.report_id = rp_a.report_id
+                 WHERE rp_t.role = 'trainee' AND rp_a.role = 'attending' AND rp_t.report_id = ?
+                 ON DUPLICATE KEY UPDATE
+                   status = VALUES(status),
+                   requested_by = VALUES(requested_by),
+                   notes = COALESCE(VALUES(notes), notes),
+                   updated_at = NOW()`,
+                [status, me.userId, notes || null, reportId]
+            );
+            affectedTotal = (res as any).affectedRows || 0;
+        } else {
+            // 'discussed' or 'not_required': applies to all triads so every participant sees the change
+            const [res] = await connection.execute(
+                'UPDATE feedback_requests SET status = ?, updated_at = NOW() WHERE report_id = ?',
+                [status, reportId]
+            );
+            affectedTotal = (res as any).affectedRows || 0;
+        }
+        await connection.commit();
+
+        // Same counts as /api/dashboard's stats.feedback_requested / feedback_discussed
+        const [countRows] = await connection.execute(
+            `SELECT COALESCE(SUM(status = 'feedback_requested'), 0) AS feedback_requested,
+                    COALESCE(SUM(status = 'discussed'), 0)          AS feedback_discussed
+             FROM feedback_requests WHERE trainee_user_id = ?`,
+            [me.userId]
+        );
+        const c: any = (countRows as any[])[0] || {};
+        return NextResponse.json({
+            success: true,
+            affectedRows: affectedTotal,
+            stats: {
+                feedback_requested: Number(c.feedback_requested) || 0,
+                feedback_discussed: Number(c.feedback_discussed) || 0,
+            },
+        });
+    } catch (err) {
+        await connection.rollback().catch(() => {});
+        console.error('Feedback update error:', err);
+        return NextResponse.json({ error: 'Failed to update feedback' }, { status: 500 });
+    } finally {
+        connection.release();
     }
 }

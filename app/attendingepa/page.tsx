@@ -5,8 +5,10 @@ import AttendingCohortChart from '@/components/AttendingCohortChart';
 import AttendingTraineeTable from '@/components/AttendingTraineeTable';
 import CohortStrengthsWeaknesses from '@/components/CohortStrengthsWeaknesses';
 import Chatbot from '@/components/Chatbot';
+import type { TraineeListItem, CohortProcedureItem } from '@/lib/epaChatbotEngine';
 import DashboardToggle from '@/components/DashboardToggle';
 import { useRouter } from 'next/navigation';
+import SignOutButton from '@/components/SignOutButton';
 
 type Trainee = {
     user_id: number;
@@ -26,6 +28,11 @@ export default function AttendingPage() {
     const [loading, setLoading] = useState(true);
     const [error, setError] = useState<string | null>(null);
     const [trainees, setTrainees] = useState<Trainee[]>([]);
+    // The API's trainee list as returned, handed to the chatbot so it doesn't refetch it.
+    const [rawTrainees, setRawTrainees] = useState<TraineeListItem[]>([]);
+    // Cohort procedure stats for the current PGY filter, fetched once and shared by
+    // the strengths and weaknesses panels (each used to fetch the same URL) and the chatbot.
+    const [cohort, setCohort] = useState<{ pgy: number | null; procedures: CohortProcedureItem[] | undefined; loading: boolean; error: string | null }>({ pgy: null, procedures: undefined, loading: true, error: null });
     const [currentUser, setCurrentUser] = useState<any | null>(null);
     const [showProfileModal, setShowProfileModal] = useState(false);
     const [profileForm, setProfileForm] = useState({ username: '', password: '', confirm_password: '', preferred_name: '', first_name: '', last_name: '', role: '' });
@@ -41,8 +48,13 @@ export default function AttendingPage() {
             setLoading(true);
             setError(null);
             try {
-                // check current user role via dashboard
-                const meRes = await fetch('/api/dashboard');
+                // Who's signed in (/api/user: one row) and the trainee list, fetched together.
+                // /api/dashboard used to be called here, which also ran the trainee
+                // procedure log and a program-wide evaluator aggregate this page never uses.
+                const [meRes, res] = await Promise.all([
+                    fetch('/api/user'),
+                    fetch('/api/attendingepa/trainees'),
+                ]);
                 if (!meRes.ok) {
                     router.push('/');
                     return;
@@ -55,7 +67,6 @@ export default function AttendingPage() {
                 // store current user for personalized header and profile edits
                 setCurrentUser(meJson.user || null);
 
-                const res = await fetch('/api/attendingepa/trainees');
                 if (!res.ok) {
                     const err = await res.json().catch(() => ({}));
                     setError(err?.message || 'Failed to load trainees');
@@ -63,6 +74,7 @@ export default function AttendingPage() {
                     return;
                 }
                 const data = await res.json();
+                setRawTrainees(data.trainees || []);
                 // Normalize trainee fields to avoid mixed types from the API
                 const normalized = (data.trainees || []).map((t: any) => {
                     // normalize pgy: null/undefined/empty -> null, numbers and numeric strings -> Number
@@ -102,6 +114,25 @@ export default function AttendingPage() {
         };
         load();
     }, [router]);
+
+    const cohortPgy = filterPgy === 'all' ? null : Number(filterPgy);
+    useEffect(() => {
+        let cancelled = false;
+        setCohort(prev => ({ ...prev, loading: true, error: null }));
+        const url = cohortPgy != null ? `/api/attendingepa/cohortproc?pgy=${cohortPgy}` : '/api/attendingepa/cohortproc';
+        fetch(url)
+            .then(async (res) => {
+                const body = await res.json().catch(() => ({}));
+                if (cancelled) return;
+                if (!res.ok || !body?.success) {
+                    setCohort({ pgy: cohortPgy, procedures: undefined, loading: false, error: body?.message || 'Failed to load cohort procedures' });
+                } else {
+                    setCohort({ pgy: cohortPgy, procedures: body.procedures || [], loading: false, error: null });
+                }
+            })
+            .catch((err) => { if (!cancelled) setCohort({ pgy: cohortPgy, procedures: undefined, loading: false, error: err?.message || 'Server error' }); });
+        return () => { cancelled = true; };
+    }, [cohortPgy]);
 
     const filtered = useMemo(() => {
         let list = trainees.slice();
@@ -242,9 +273,8 @@ export default function AttendingPage() {
                             Edit Profile
                         </button>
 
-                        <button
+                        <SignOutButton
                             className="az-header-btn"
-                            onClick={async () => { try { await fetch('/api/logout', { method: 'POST' }); } finally { router.push('/'); } }}
                             style={{
                                 background: 'linear-gradient(135deg, #ff6b6b, #ee5a52)',
                                 color: '#fff',
@@ -286,7 +316,7 @@ export default function AttendingPage() {
                                 <line x1="21" y1="12" x2="9" y2="12"/>
                             </svg>
                             Logout
-                        </button>
+                        </SignOutButton>
                     </div>
                 </div>
 
@@ -397,12 +427,8 @@ export default function AttendingPage() {
                                         setProfileError(data?.message || 'Failed to update profile');
                                     } else {
                                         setProfileSuccess(data?.message || 'Profile updated');
-                                        // refresh current user info
-                                        const meRes = await fetch('/api/dashboard');
-                                        if (meRes.ok) {
-                                            const me = await meRes.json();
-                                            setCurrentUser(me.user || null);
-                                        }
+                                        // The PATCH response carries the updated user; no second request needed.
+                                        if (data?.user) setCurrentUser(data.user);
                                         setTimeout(() => setShowProfileModal(false), 900);
                                     }
                                 } catch (err: any) {
@@ -551,13 +577,19 @@ export default function AttendingPage() {
                                     <div className="az-sw-item" style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
                                         <CohortStrengthsWeaknesses
                                             mode="strengths"
-                                            pgyFilter={filterPgy === 'all' ? null : Number(filterPgy)}
+                                            pgyFilter={cohortPgy}
+                                            localProcedures={cohort.procedures}
+                                            externalLoading={cohort.loading}
+                                            externalError={cohort.error}
                                         />
                                     </div>
                                     <div className="az-sw-item" style={{ flex: 1, minHeight: 0, overflow: 'hidden' }}>
                                         <CohortStrengthsWeaknesses
                                             mode="weaknesses"
-                                            pgyFilter={filterPgy === 'all' ? null : Number(filterPgy)}
+                                            pgyFilter={cohortPgy}
+                                            localProcedures={cohort.procedures}
+                                            externalLoading={cohort.loading}
+                                            externalError={cohort.error}
                                         />
                                     </div>
                                 </div>
@@ -584,7 +616,10 @@ export default function AttendingPage() {
             </div>
             
             {/* Chatbot component at the bottom of the page */}
-            <Chatbot />
+            <Chatbot
+                initialTrainees={rawTrainees}
+                initialCohort={cohort.procedures && !cohort.loading ? { pgy: cohort.pgy, procedures: cohort.procedures } : undefined}
+            />
         </div>
     );   
 }

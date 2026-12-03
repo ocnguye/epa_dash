@@ -4,6 +4,7 @@ import React, { useEffect, useState, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import ProvisionGauge from '../../components/EPAProvisionGauge';
 import { formatPGY } from '../../lib/formatPGY';
+import SignOutButton from '@/components/SignOutButton';
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -105,6 +106,7 @@ export default function AdminDash() {
                 if (res.status === 401 || res.status === 403) { router.push('/'); return; }
                 const data = await res.json();
                 if (!data.success) { setError(data.message || 'Failed to load EPA provision data'); setLoading(false); return; }
+                if (data.user) setCurrentUser(data.user);
                 setSummary(data.summary || []);
                 setDetails(data.details || {});
                 setTotalMissingEpa(data.total_missing_epa ?? 0);
@@ -260,7 +262,7 @@ export default function AdminDash() {
                             </svg>
                             Edit Profile
                         </button>
-                        <button className="az-header-btn" onClick={async () => { try { await fetch('/api/logout', { method: 'POST' }); } finally { router.push('/'); } }}
+                        <SignOutButton className="az-header-btn"
                             style={{ ...headerBtnBase, background: 'linear-gradient(135deg, #ff6b6b, #ee5a52)', color: '#fff', border: '1px solid rgba(55,65,81,0.08)' }}
                             onMouseEnter={e => { (e.currentTarget as HTMLButtonElement).style.transform = 'translateY(-1px)'; (e.currentTarget as HTMLButtonElement).style.boxShadow = '0 4px 8px rgba(238,90,82,0.4)'; }}
                             onMouseLeave={e => { (e.currentTarget as HTMLButtonElement).style.transform = 'translateY(0)'; (e.currentTarget as HTMLButtonElement).style.boxShadow = '0 1px 2px rgba(0,0,0,0.04)'; }}
@@ -269,7 +271,7 @@ export default function AdminDash() {
                                 <path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4" /><polyline points="16,17 21,12 16,7" /><line x1="21" y1="12" x2="9" y2="12" />
                             </svg>
                             Logout
-                        </button>
+                        </SignOutButton>
                     </div>
                 </div>
 
@@ -299,8 +301,8 @@ export default function AdminDash() {
                                     if (!res.ok) { setProfileError(data?.message || 'Failed to update profile'); }
                                     else {
                                         setProfileSuccess(data?.message || 'Profile updated');
-                                        const meRes = await fetch('/api/me');
-                                        if (meRes.ok) { const me = await meRes.json(); setCurrentUser(me.user || null); }
+                                        // The PATCH response carries the updated user; no second request needed.
+                                        if (data?.user) setCurrentUser(data.user);
                                         setTimeout(() => setShowProfileModal(false), 900);
                                     }
                                 } catch (err: any) { setProfileError(err?.message || 'Server error'); }

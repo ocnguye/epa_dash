@@ -9,7 +9,10 @@
 //   proc_type_aliases   (proc_type_id FK→proc_types.id, alias_id FK→proc_aliases.id)
 //   proc_types          (id, proc_code, proc_desc, proc_cat, core_category, complexity)
 
-import type { Connection } from 'mysql2/promise';
+import type { Pool } from 'mysql2/promise';
+
+// Accepts the shared pool from @/lib/db (only .execute is used).
+type Connection = Pick<Pool, 'execute'>;
 import type { ProcedureAliasResolution, AliasLookupRow } from './epaChatbotEngine';
 
 export type { ProcedureAliasResolution };

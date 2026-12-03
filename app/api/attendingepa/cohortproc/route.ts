@@ -1,31 +1,19 @@
 import { NextRequest, NextResponse } from 'next/server';
-import mysql from 'mysql2/promise';
+import { pool } from '@/lib/db';
 import { resolveProcedureAliasFromQuery, getProcTypesByIds } from '@/lib/procAliasLookup';
-import { requireUser } from '@/lib/requireUser';
+import { requireUser, AuthError } from '@/lib/requireUser';
 import { findClosestProcTypes } from '@/lib/procConceptLookup';
 
-const getConnection = async () => mysql.createConnection({
-    host: process.env.AWS_RDS_HOST,
-    user: process.env.AWS_RDS_USER,
-    password: process.env.AWS_RDS_PWD || process.env.AWS_RDS_PASS,
-    database: process.env.AWS_RDS_DB || 'powerscribe',
-});
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
     try {
-        const me = await requireUser(['attending']);
+        await requireUser(['attending']);
 
-        const connection = await getConnection();
+        // Shared pool (named `connection` because the lookup helpers take it as one).
+        const connection = pool;
 
-        const [authRows] = await connection.execute(
-            'SELECT role FROM users WHERE username = ?',
-            [me.username]
-        );
-        const auth = Array.isArray(authRows) && (authRows as any)[0] ? (authRows as any)[0] : null;
-        if (!auth || String(auth.role) !== 'attending') {
-            await connection.end();
-            return NextResponse.json({ success: false, message: 'Forbidden' }, { status: 403 });
-        }
 
         const { searchParams } = new URL(req.url);
         const pgyParam = searchParams.get('pgy');
@@ -48,7 +36,6 @@ export async function GET(req: NextRequest) {
         if (requestedProcTypeIds.length > 0) {
             const picked = await getProcTypesByIds(connection, requestedProcTypeIds);
             if (picked.length === 0) {
-                await connection.end();
                 return NextResponse.json({ success: false, message: 'No matching procedures for the given proc_type_ids' }, { status: 400 });
             }
             canonicalProcDescs = picked.map(p => p.proc_desc);
@@ -57,7 +44,6 @@ export async function GET(req: NextRequest) {
             const aliasResolution = await resolveProcedureAliasFromQuery(connection, q);
 
             if (aliasResolution.ambiguous.length > 0) {
-                await connection.end();
                 return NextResponse.json({
                     success: true,
                     disambiguation: {
@@ -134,12 +120,10 @@ export async function GET(req: NextRequest) {
         if (q && !matchedViaAlias && rows.length === 0) {
             const closest = await findClosestProcTypes(connection, q);
             if (closest.length > 0) {
-                await connection.end();
                 return NextResponse.json({ success: true,
                     disambiguation: { query: q, matchedAlias: null, closest: true, candidates: closest } });
             }
         }
-        await connection.end();
 
         // Aggregate per procedure — same logic as the component's useMemo
         const statsMap: Record<string, { desc: string; code: string; complexity: number | null; sum: number; count: number; totalCount: number }> = {};
@@ -180,6 +164,9 @@ export async function GET(req: NextRequest) {
         return NextResponse.json({ success: true, procedures });
     } catch (err) {
         console.error('[cohort-procedures]', err);
-        return NextResponse.json({ success: false, message: 'Server error', error: (err as Error).message }, { status: 500 });
+        if (err instanceof AuthError) {
+            return NextResponse.json({ success: false, message: err.message }, { status: err.status });
+        }
+        return NextResponse.json({ success: false, message: 'Server error' }, { status: 500 });
     }
 }

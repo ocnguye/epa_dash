@@ -13,17 +13,24 @@ type Props = {
     pgyFilter?: number | null;
     mode: 'strengths' | 'weaknesses';
     localProcedures?: ProcedureStat[];
+    // When the parent fetches the data itself (to share one request between the
+    // strengths and weaknesses panels), it passes its loading/error state here.
+    // If any of these three props is set, this component does not fetch.
+    externalLoading?: boolean;
+    externalError?: string | null;
 };
 
-export default function CohortStrengthsWeaknesses({ pgyFilter, mode, localProcedures }: Props) {
-    const [loading, setLoading] = useState(!localProcedures);
-    const [error, setError] = useState<string | null>(null);
+export default function CohortStrengthsWeaknesses({ pgyFilter, mode, localProcedures, externalLoading, externalError }: Props) {
+    const parentOwnsData = localProcedures !== undefined || externalLoading !== undefined || externalError !== undefined;
+    const [ownLoading, setLoading] = useState(!parentOwnsData);
+    const [ownError, setError] = useState<string | null>(null);
+    const loading = parentOwnsData ? !!externalLoading : ownLoading;
+    const error = parentOwnsData ? (externalError ?? null) : ownError;
     const [procedures, setProcedures] = useState<ProcedureStat[]>(localProcedures ?? []);
 
     useEffect(() => {
-        if (localProcedures) {
-            setProcedures(localProcedures);
-            setLoading(false);
+        if (parentOwnsData) {
+            setProcedures(localProcedures ?? []);
             return;
         }
         const load = async () => {
@@ -48,7 +55,7 @@ export default function CohortStrengthsWeaknesses({ pgyFilter, mode, localProced
             }
         };
         load();
-    }, [pgyFilter, localProcedures]);
+    }, [pgyFilter, localProcedures, parentOwnsData]);
 
     const items = useMemo(() => {
         const qualified = procedures.filter(p => p.count >= 2);

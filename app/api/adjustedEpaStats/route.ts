@@ -1,29 +1,17 @@
 /**
  * /api/adjustedEpaStats/route.ts
  *
- * Returns two lookup maps needed to hydrate computeAdjustedEpa():
+ * Returns the procedure lookup map needed to hydrate computeAdjustedEpa():
  *
- *   evaluatorStats    – µe / σe per attending, keyed by attending_user_id
  *   procedureMedians  – median fluoro time and/or dose per procedure code,
  *                       keyed by proc_code (lowercased)
  *
+ * Evaluator statistics (µe / σe per attending) are NOT returned here: the
+ * trainee dashboard already receives them from /api/dashboard (evaluatorStats,
+ * same AVG / population STD over the same rows), so computing them twice per
+ * page load was wasted work. See lib/adjustedEpa.ts for how both are used.
+ *
  * Accessible by: trainee | attending | admin
- *
- * All three roles receive the same evaluatorStats and procedureMedians payload.
- * Trainees need this to render adjusted EPA on their own dashboard.
- * Attendings and admins may use it for their own views.
- *
- * ── Evaluator exclusion rules ─────────────────────────────────────────────────
- *
- *   A) epa_score IS NULL / not between 1–5
- *      Missing/NR — excluded so absent scores don't skew µe or σe.
- *
- *   B) Attending has zero valid scores.
- *      HAVING clause produces no row → frontend falls back to Zeval = 0.
- *
- *   C) Attending has exactly 1 valid score.
- *      HAVING valid_score_count >= 2 excludes them — STDDEV_POP of a single
- *      value is 0, making the z-score undefined. Zeval → 0 for their scores.
  *
  * ── Metric availability by scan type ─────────────────────────────────────────
  *
@@ -34,23 +22,11 @@
  */
 
 import { NextRequest, NextResponse } from 'next/server';
-import mysql from 'mysql2/promise';
-import { requireUser } from '@/lib/requireUser';
+import { pool } from '@/lib/db';
+import { requireUser, AuthError } from '@/lib/requireUser';
 
-const getConnection = async () =>
-    mysql.createConnection({
-        host: process.env.AWS_RDS_HOST,
-        user: process.env.AWS_RDS_USER,
-        password: process.env.AWS_RDS_PWD,
-        database: process.env.AWS_RDS_DB || 'powerscribe',
-    });
-
-interface EvaluatorStatsRow {
-    attending_user_id: number;
-    evaluator_mean: number;
-    evaluator_std_dev: number;
-    valid_score_count: number;
-}
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
 
 interface ProcedureMedianRow {
     proc_code: string;
@@ -65,59 +41,11 @@ interface ProcedureMedianRow {
 
 export async function GET(req: NextRequest) {
     try {
-        const me = await requireUser(['trainee', 'attending', 'admin']);
+        await requireUser(['trainee', 'attending', 'admin']);
 
-        const connection = await getConnection();
+        // ── Per-procedure medians + complexity ─────────────────────────────────
 
-        // ── Auth: any authenticated user may call this endpoint ───────────────
-        const [authRows] = await connection.execute(
-            'SELECT role, user_id FROM users WHERE username = ?',
-            [me.username]
-        );
-        const auth = Array.isArray(authRows) && authRows[0]
-            ? (authRows as any)[0]
-            : null;
-
-        if (!auth) {
-            await connection.end();
-            return NextResponse.json(
-                { success: false, message: 'User not found' },
-                { status: 404 }
-            );
-        }
-
-        // No role restriction — any authenticated user may fetch aggregate
-        // evaluator stats and procedure medians. No individual scores or other
-        // trainees' data are exposed; this is safe for all roles.
-
-        // ── Query 1: Evaluator statistics ──────────────────────────────────────
-        // All roles receive the full evaluatorStats map — trainees need it to
-        // compute adjusted EPA for scores given to them by any attending.
-        // No per-user scoping here; the data is attending-level aggregates only
-        // (no individual scores or PII beyond attending_user_id are exposed).
-
-        const [evaluatorRows] = await connection.execute(`
-            SELECT
-                rp_att.user_id                      AS attending_user_id,
-                ROUND(AVG(es.epa_score), 4)         AS evaluator_mean,
-                ROUND(STDDEV_POP(es.epa_score), 4)  AS evaluator_std_dev,
-                COUNT(es.id)                        AS valid_score_count
-            FROM report_participants rp_att
-            JOIN report_participants rp_trainee
-                ON  rp_trainee.report_id = rp_att.report_id
-                AND rp_trainee.role      = 'trainee'
-            JOIN epa_scores es
-                ON  es.report_participant_id = rp_trainee.id
-                AND es.epa_score IS NOT NULL
-                AND es.epa_score BETWEEN 1 AND 5
-            WHERE rp_att.role = 'attending'
-            GROUP BY rp_att.user_id
-            HAVING valid_score_count >= 2
-        `);
-
-        // ── Query 2: Per-procedure medians + complexity ────────────────────────
-
-        const [procedureRows] = await connection.execute(`
+        const [procedureRows] = await pool.execute(`
             SELECT
                 pt.proc_code,
                 pt.proc_desc,
@@ -172,27 +100,6 @@ export async function GET(req: NextRequest) {
             ORDER BY pt.proc_code
         `);
 
-        await connection.end();
-
-        // ── Shape evaluator stats ──────────────────────────────────────────────
-
-        const evaluatorStats: Record<number, {
-            mean: number;
-            stdDev: number;
-            validScoreCount: number;
-            biasAdjustmentApplicable: boolean;
-        }> = {};
-
-        for (const row of evaluatorRows as EvaluatorStatsRow[]) {
-            const std = parseFloat(String(row.evaluator_std_dev)) || 0;
-            evaluatorStats[row.attending_user_id] = {
-                mean: parseFloat(String(row.evaluator_mean)),
-                stdDev: std,
-                validScoreCount: Number(row.valid_score_count),
-                biasAdjustmentApplicable: std > 0,
-            };
-        }
-
         // ── Shape procedure medians ────────────────────────────────────────────
 
         const procedureMedians: Record<string, {
@@ -230,17 +137,16 @@ export async function GET(req: NextRequest) {
 
         return NextResponse.json({
             success: true,
-            evaluatorStats,
             procedureMedians,
         });
 
     } catch (err) {
+        if (err instanceof AuthError) {
+            return NextResponse.json({ success: false, message: err.message }, { status: err.status });
+        }
+        console.error('adjustedEpaStats error:', (err as Error).message);
         return NextResponse.json(
-            {
-                success: false,
-                message: 'Server error',
-                error: (err as Error).message,
-            },
+            { success: false, message: 'Server error' },
             { status: 500 }
         );
     }

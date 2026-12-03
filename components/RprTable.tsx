@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState, useMemo } from 'react';
+import React, { useState, useMemo } from 'react';
 
 type Row = {
   accession?: string | null;
@@ -16,28 +16,12 @@ type Row = {
   trainee_user_id?: number | null;
 };
 
-export default function RprTable({ rows }: { rows: Row[] }) {
-  const [user, setUser] = useState<any | null>(null);
+// `user` comes from the page (which already fetched /api/user) rather than a second request here.
+export default function RprTable({ rows, user }: { rows: Row[]; user: any | null }) {
   // timeframe/month filtering removed for table — show all reports for this trainee
   const [procedureFilter, setProcedureFilter] = useState<string>('');
   const [rprFilter, setRprFilter] = useState<string>('all');
 
-  useEffect(() => {
-    let mounted = true;
-    fetch('/api/user', { credentials: 'same-origin', headers: { Accept: 'application/json' } })
-      .then((r) => r.json())
-      .then((p) => {
-        if (!mounted) return;
-        if (p && p.success && p.user) setUser(p.user);
-      })
-      .catch(() => {})
-    return () => { mounted = false; };
-  }, []);
-
-  useEffect(() => {
-    // timeframe/month UI removed for table — nothing to fetch here
-    return () => {};
-  }, []);
 
   // (no months fetch here) keep timeframe as simple relative ranges
   const displayedRows = useMemo(() => {

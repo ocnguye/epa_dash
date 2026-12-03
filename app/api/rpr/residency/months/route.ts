@@ -1,19 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
-import mysql from 'mysql2/promise';
+import { pool } from '@/lib/db';
+import { requireUser, AuthError } from '@/lib/requireUser';
 
-const getConnection = async () => mysql.createConnection({
-  host: process.env.AWS_RDS_HOST,
-  user: process.env.AWS_RDS_USER,
-  password: process.env.AWS_RDS_PWD || process.env.AWS_RDS_PASS,
-  database: process.env.AWS_RDS_DB || 'powerscribe',
-});
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
   try {
-    const username = req.cookies.get('username')?.value;
-    if (!username) return NextResponse.json({ success: false, message: 'Not authenticated' }, { status: 401 });
+    await requireUser();
 
-    const conn = await getConnection();
     // fixed residency PGY per requirement
     const myPgy = 6;
 
@@ -27,12 +22,15 @@ export async function GET(req: NextRequest) {
       ORDER BY mon DESC
     `;
 
-    const [rows] = await conn.execute(sql, [myPgy]) as [any[], any];
-    await conn.end();
+    const [rows] = await pool.execute(sql, [myPgy]) as [any[], any];
 
     const months = (rows || []).map((r: any) => r.mon).filter(Boolean);
     return NextResponse.json({ success: true, data: months });
   } catch (err) {
+    if (err instanceof AuthError) {
+      return NextResponse.json({ success: false, message: err.message }, { status: err.status });
+    }
+    console.error('RPR residency months error', err);
     return NextResponse.json({ success: false, message: 'Server error', error: (err as Error).message }, { status: 500 });
   }
 }

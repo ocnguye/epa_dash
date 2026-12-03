@@ -128,7 +128,14 @@ function cohortNoMatchMessage(phrase: string, pgyUsed: number | null, cohort: Co
 
 // ─── Main component ───────────────────────────────────────────────────────────
 
-export default function Chatbot() {
+type ChatbotProps = {
+  // Data the attending page has already loaded, so the chatbot doesn't fetch it
+  // again. Both are optional: without them the chatbot fetches on demand.
+  initialTrainees?: TraineeListItem[];
+  initialCohort?: { pgy: number | null; procedures: CohortProcedureItem[] };
+};
+
+export default function Chatbot({ initialTrainees, initialCohort }: ChatbotProps = {}) {
   const [open, setOpen] = useState(false);
   const [input, setInput] = useState('');
   const [loading, setLoading] = useState(false);
@@ -142,6 +149,14 @@ export default function Chatbot() {
   useEffect(() => {
     scrollRef.current?.scrollTo({ top: scrollRef.current.scrollHeight, behavior: 'smooth' });
   }, [messages, loading]);
+
+  // Seed the caches from page data (same responses the fetches below would return).
+  useEffect(() => {
+    if (initialTrainees && initialTrainees.length > 0) traineeListRef.current = initialTrainees;
+  }, [initialTrainees]);
+  useEffect(() => {
+    if (initialCohort) cohortCache.current.set(`cohort::${initialCohort.pgy ?? 'all'}`, initialCohort.procedures);
+  }, [initialCohort]);
 
   useEffect(() => {
     if (open && traineeListRef.current.length === 0) {

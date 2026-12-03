@@ -32,6 +32,7 @@ import {
 import { useRouter } from 'next/navigation';
 import DashboardToggle from '@/components/DashboardToggle';
 import ReportProgressCircle from '@/components/ReportProgressCircle';
+import SignOutButton from '@/components/SignOutButton';
 
 ChartJS.register(
     CategoryScale, 
@@ -343,8 +344,14 @@ export default function Dashboard() {
                             : proc
                     )
                 );
-                // Refresh stats
-                fetchDashboard();
+                // The PATCH returns the updated feedback counts, so only those stats
+                // change; reloading the whole dashboard (5 queries) isn't needed.
+                const body = await response.json().catch(() => ({}));
+                if (body?.stats) {
+                    setStats((prev: any) => ({ ...prev, ...body.stats }));
+                } else {
+                    fetchDashboard();
+                }
             }
         } catch (error) {
             console.error('Failed to update status:', error);
@@ -419,8 +426,13 @@ export default function Dashboard() {
                 setProfileError(data?.message || 'Failed to update profile');
             } else {
                 setProfileSuccess(data?.message || 'Profile updated');
-                // refresh dashboard user info
-                await fetchDashboard();
+                if (typeof payload.pgy !== 'undefined' && payload.pgy !== (user as any)?.pgy) {
+                    // PGY decides the peer cohort, so the cohort averages must be reloaded.
+                    await fetchDashboard();
+                } else if (data?.user) {
+                    // The PATCH response carries the updated user; merge it (keeps pgy_note).
+                    setUser((prev: any) => (prev ? { ...prev, ...data.user } : data.user));
+                }
                 // close automatically after a short delay
                 setTimeout(() => closeProfileModal(), 900);
             }
@@ -1156,9 +1168,8 @@ export default function Dashboard() {
                         </button>
 
                         {/* Logout Button */}
-                        <button
+                        <SignOutButton
                             className="tr-header-btn"
-                            onClick={async () => { try { await fetch('/api/logout', { method: 'POST' }); } finally { router.push('/'); } }}
                             style={{
                                 background: 'linear-gradient(135deg, #ff6b6b, #ee5a52)',
                                 color: '#fff',
@@ -1200,7 +1211,7 @@ export default function Dashboard() {
                                 <line x1="21" y1="12" x2="9" y2="12"/>
                             </svg>
                             Logout
-                        </button>
+                        </SignOutButton>
                     </div>
                 </div>
 

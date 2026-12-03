@@ -1,66 +1,49 @@
 import { NextRequest, NextResponse } from 'next/server';
-import mysql from 'mysql2/promise';
+import { pool } from '@/lib/db';
+import { requireUser, AuthError } from '@/lib/requireUser';
+
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest) {
   try {
-    const username = req.cookies.get('username')?.value;
-    if (!username) {
-      return NextResponse.json({ success: false, message: 'Not authenticated' }, { status: 401 });
-    }
+    const me = await requireUser();
 
-    const connection = await mysql.createConnection({
-      host: process.env.AWS_RDS_HOST,
-      user: process.env.AWS_RDS_USER,
-      password: process.env.AWS_RDS_PWD || process.env.AWS_RDS_PASS,
-      database: process.env.AWS_RDS_DB || 'powerscribe',
-    });
+    // requireUser already loaded the trainee's id and name for the matching below.
+    const userId = Number(me.userId);
+    const firstName = me.firstName || '';
+    const lastName = me.lastName || '';
 
-    // Find the logged-in user so we can filter rpr_reports for that trainee
-    const [userRows] = await connection.execute(
-      `SELECT user_id, first_name, last_name FROM users WHERE username = ? LIMIT 1`,
-      [username]
-    );
-    if (!Array.isArray(userRows) || (userRows as any).length === 0) {
-      await connection.end();
-      return NextResponse.json({ success: false, message: 'User not found' }, { status: 404 });
-    }
-    const rawUser = (userRows as any)[0];
-    const userId = Number(rawUser.user_id);
-    const firstName = rawUser.first_name || '';
-    const lastName = rawUser.last_name || '';
-
-    // Optional score filter (1-4) for returned reports. Defaults to 4 if not supplied.
+    // Optional score filter (1-4) for returned reports.
     const scoreParam = req.nextUrl.searchParams.get('score');
     const score = scoreParam ? parseInt(scoreParam, 10) : null;
     if (score !== null && (Number.isNaN(score) || score < 1 || score > 4)) {
-      await connection.end();
       return NextResponse.json({ success: false, message: 'Invalid score parameter; must be 1,2,3 or 4' }, { status: 400 });
     }
 
     // Return recent RPR reports only for this trainee (flexible matching similar to other APIs)
     let scoreFilter = '';
+    const scoreParams: any[] = [];
     if (score !== null) {
-      scoreFilter = ` AND (r.rpr_number_value = ${score} OR UPPER(COALESCE(r.rpr_number_raw, '')) REGEXP 'RPR[[:space:]]*${score}|RPR${score}|RPR-${score}')`;
+      scoreFilter = ` AND (r.rpr_number_value = ? OR UPPER(COALESCE(r.rpr_number_raw, '')) REGEXP ?)`;
+      scoreParams.push(score, `RPR[[:space:]]*${score}|RPR${score}|RPR-${score}`);
     }
 
-    const [rows] = await connection.execute(
+    // Only the columns the RPR table reads. The full report text (FinalReport),
+    // feedback, modality and patient class are not sent: no client uses them,
+    // and they made up most of the payload on phones.
+    const [rows] = await pool.execute(
       `SELECT
          r.Accession AS accession,
-         r.Modality AS modality,
          r.ProcedureName AS procedure_name,
-         r.PatientClass AS patient_class,
-         r.FEEDBACK AS feedback,
          r.FIRST_RESIDENT AS first_resident,
          r.SIGNING_MD AS signing_md,
          -- Return an ISO-like createdate string, coalescing to EXAM_FINAL_DATE when CREATEDATE is null
          DATE_FORMAT(COALESCE(r.CREATEDATE, r.EXAM_FINAL_DATE), '%Y-%m-%dT%T') AS createdate,
          -- Return EXAM_FINAL_DATE as an ISO-like string (or null)
          DATE_FORMAT(r.EXAM_FINAL_DATE, '%Y-%m-%dT%T') AS exam_final_date,
-         r.FinalReport AS final_report,
          r.rpr_number_raw AS rpr_number_raw,
          r.rpr_number_value AS rpr_number_value,
-         r.trainee_id AS trainee_id_raw,
-         r.attending_id AS attending_id_raw,
          u1.user_id AS trainee_user_id,
          CONCAT(u1.first_name, ' ', u1.last_name) AS trainee_name,
          u2.user_id AS attending_user_id,
@@ -75,13 +58,15 @@ export async function GET(req: NextRequest) {
          OR r.FIRST_RESIDENT = CONCAT(?, ' ', ?)
        ) ${scoreFilter}
        ORDER BY COALESCE(r.CREATEDATE, r.EXAM_FINAL_DATE) DESC`,
-      [userId, firstName, lastName, username, firstName, lastName]
+      [userId, firstName, lastName, me.username, firstName, lastName, ...scoreParams]
     );
 
-    await connection.end();
     return NextResponse.json({ success: true, data: rows });
   } catch (err) {
+    if (err instanceof AuthError) {
+      return NextResponse.json({ success: false, message: err.message }, { status: err.status });
+    }
     console.error('RPR API error', err);
-    return NextResponse.json({ success: false, message: 'Server error', error: (err as Error).message }, { status: 500 });
+    return NextResponse.json({ success: false, message: 'Server error' }, { status: 500 });
   }
 }

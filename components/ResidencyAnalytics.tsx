@@ -52,42 +52,27 @@ type PointRow = {
   disagree_percent: number; // 0-100
 };
 
-export default function ResidencyAnalytics() {
-  const [selectedMonth, setSelectedMonth] = useState<string | null>(null); // YYYY-MM
-  const [months, setMonths] = useState<string[]>([]);
+// The month list comes from the attending RPR page, which fetches it once for
+// both tabs (it used to be refetched every time a tab was shown).
+export default function ResidencyAnalytics({ months, monthsLoading }: { months: string[]; monthsLoading: boolean }) {
+  const [selectedMonth, setSelectedMonth] = useState<string | null>(months[0] ?? null); // YYYY-MM
   const [rows, setRows] = useState<PointRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [score, setScore] = useState<number>(4);
-  const [monthsLoading, setMonthsLoading] = useState(false);
 
-  // fetch available months on mount
+
+  // Default to the newest month once the list arrives.
   useEffect(() => {
-    let mounted = true;
-    setMonthsLoading(true);
-    fetch('/api/rpr/residency/months', { credentials: 'same-origin', headers: { Accept: 'application/json' } })
-      .then(r => r.json())
-      .then((payload) => {
-        if (!mounted) return;
-        if (payload && payload.success && Array.isArray(payload.data)) {
-          // payload.data expected like ['2022-06', '2022-07', ...]
-          const list = payload.data as string[];
-          // sort descending (most recent first)
-          list.sort((a, b) => b.localeCompare(a));
-                setMonths(list);
-                if (list.length > 0) setSelectedMonth(list[0]);
-        } else {
-          setError(payload?.message || 'Unexpected response fetching months');
-        }
-      })
-      .catch((e) => setError(String(e?.message || e)))
-      .finally(() => { if (mounted) setMonthsLoading(false); });
-
-    return () => { mounted = false; };
-  }, []);
+    if (!selectedMonth && months.length > 0) setSelectedMonth(months[0]);
+  }, [months, selectedMonth]);
 
   // fetch data when selectedMonth or score changes
   useEffect(() => {
+    // Wait for the month list: fetching the last-week view first and then the
+    // real month sent a request that was thrown away. The last-week view is
+    // still used when there are no months at all.
+    if (!selectedMonth && (monthsLoading || months.length > 0)) return;
     let mounted = true;
     setLoading(true);
     setError(null);
@@ -108,7 +93,7 @@ export default function ResidencyAnalytics() {
       .finally(() => { if (mounted) setLoading(false); });
 
     return () => { mounted = false; };
-  }, [selectedMonth, score]);
+  }, [selectedMonth, score, monthsLoading, months.length]);
 
   const labels = rows.map(r => r.label);
   const counts = rows.map(r => r.total_reports);

@@ -2,7 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import bcrypt from 'bcryptjs';
 import { pool } from '@/lib/db';
 import { getSession } from '@/lib/session';
-import { requireUser, AuthError } from '@/lib/requireUser';
+import { requireUser, AuthError, type AuthedUser } from '@/lib/requireUser';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
@@ -13,29 +13,30 @@ const fail = (message: string, status: number) =>
 const authResponse = (err: unknown) =>
     err instanceof AuthError ? fail(err.message, err.status) : null;
 
+// Shape returned by GET and PATCH, so a page can set its user state from either.
+const userJson = (u: {
+    user_id: number; username: string; first_name: string | null; last_name: string | null;
+    preferred_name: string | null; role: string | null; pgy: number | null;
+}) => ({
+    user_id: Number(u.user_id),
+    username: u.username,
+    first_name: u.first_name ?? null,
+    last_name: u.last_name ?? null,
+    preferred_name: u.preferred_name ?? null,
+    role: u.role ?? null,
+    pgy: u.pgy == null ? null : Number(u.pgy),
+});
+
+const fromAuthed = (me: AuthedUser) => userJson({
+    user_id: me.userId, username: me.username, first_name: me.firstName, last_name: me.lastName,
+    preferred_name: me.preferredName, role: me.role, pgy: me.pgy,
+});
+
 export async function GET() {
     try {
+        // requireUser already loaded the profile row; no second query needed.
         const me = await requireUser();
-        const [rows] = await pool.execute(
-            `SELECT user_id, username, first_name, last_name, preferred_name, role, pgy
-             FROM users WHERE user_id = ?`,
-            [me.userId],
-        );
-        const u: any = (rows as any[])[0];
-        if (!u) return fail('User not found', 404);
-
-        return NextResponse.json({
-            success: true,
-            user: {
-                user_id: Number(u.user_id),
-                username: u.username,
-                first_name: u.first_name ?? null,
-                last_name: u.last_name ?? null,
-                preferred_name: u.preferred_name ?? null,
-                role: u.role ?? null,
-                pgy: u.pgy == null ? null : Number(u.pgy),
-            },
-        });
+        return NextResponse.json({ success: true, user: fromAuthed(me) });
     } catch (err) {
         const r = authResponse(err);
         if (r) return r;
@@ -104,7 +105,7 @@ export async function PATCH(req: NextRequest) {
         updates.push('pgy = ?'); params.push(pgyNum);
     }
 
-    if (updates.length === 0) return NextResponse.json({ success: true, message: 'Nothing to update' });
+    if (updates.length === 0) return NextResponse.json({ success: true, message: 'Nothing to update', user: fromAuthed(me) });
 
     const conn = await pool.getConnection();
     try {
@@ -126,5 +127,16 @@ export async function PATCH(req: NextRequest) {
         await session.save();
     }
 
-    return NextResponse.json({ success: true, message: 'Account updated' });
+    // Return the updated user so pages can set state without a second request.
+    const [rows] = await pool.execute(
+        `SELECT user_id, username, first_name, last_name, preferred_name, role, pgy
+         FROM users WHERE user_id = ?`,
+        [me.userId],
+    );
+    const updated: any = (rows as any[])[0];
+    return NextResponse.json({
+        success: true,
+        message: 'Account updated',
+        user: updated ? userJson(updated) : fromAuthed(me),
+    });
 }

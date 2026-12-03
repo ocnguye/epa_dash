@@ -1,6 +1,7 @@
 "use client";
 
-import React, { useEffect, useState } from 'react';
+import React from 'react';
+import type { RprCohortResult } from './Rpr4Compare';
 import {
   Chart as ChartJS,
   LinearScale,
@@ -23,44 +24,20 @@ type TraineePoint = {
   total_with_rpr: number;
 };
 
-export default function RprCohortChart({ score = 4 }: { score?: number | null }) {
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [points, setPoints] = useState<TraineePoint[]>([]);
-  const [cohortPercent, setCohortPercent] = useState<number>(0);
-  const [overallPercent, setOverallPercent] = useState<number>(0);
-
-  useEffect(() => {
-    let mounted = true;
-    setLoading(true);
-    const url = `/api/rpr/cohort${(typeof score === 'number' && score > 0) ? `?score=${score}` : ''}`;
-    console.debug('[RprCohortChart] fetch', url);
-    fetch(url, { credentials: 'same-origin', headers: { Accept: 'application/json' } })
-      .then(r => r.json())
-      .then((payload) => {
-        if (!mounted) return;
-        if (payload && payload.success && payload.data) {
-          const raw: any = payload.data;
-          const trainees = (raw.trainees || []).map((t: any, idx: number) => ({
-            anon_id: `Trainee ${idx + 1}`,
-            is_current: !!t.is_current,
-            pgy: t.pgy ?? null,
-            disagree_percent: Number(t.disagree_percent) || 0,
-            disagree_count: Number(t.disagree_count) || 0,
-            total_with_rpr: Number(t.total_with_rpr) || 0,
-          } as TraineePoint));
-          setPoints(trainees);
-          setCohortPercent(Number(raw.cohort_percent) || 0);
-          setOverallPercent(Number(raw.overall_percent) || 0);
-        } else {
-          setError(payload?.message || 'Unexpected response');
-        }
-      })
-      .catch(e => setError(String(e?.message || e)))
-      .finally(() => { if (mounted) setLoading(false); });
-
-    return () => { mounted = false; };
-  }, [score]);
+// Display-only: the page fetches /api/rpr/cohort once and shares it with Rpr4Compare.
+export default function RprCohortChart({ score = 4, result }: { score?: number | null; result: RprCohortResult }) {
+  const { loading, error } = result;
+  const raw: any = result.data;
+  const points: TraineePoint[] = (raw?.trainees || []).map((t: any, idx: number) => ({
+    anon_id: `Trainee ${idx + 1}`,
+    is_current: !!t.is_current,
+    pgy: t.pgy ?? null,
+    disagree_percent: Number(t.disagree_percent) || 0,
+    disagree_count: Number(t.disagree_count) || 0,
+    total_with_rpr: Number(t.total_with_rpr) || 0,
+  } as TraineePoint));
+  const cohortPercent = Number(raw?.cohort_percent) || 0;
+  const overallPercent = Number(raw?.overall_percent) || 0;
 
   if (loading) return <div style={{ padding: 12, background: '#fff', borderRadius: 8 }}>Loading chart…</div>;
   if (error) return <div style={{ padding: 12, background: '#fff', borderRadius: 8, color: 'red' }}>{error}</div>;

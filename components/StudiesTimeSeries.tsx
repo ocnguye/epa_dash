@@ -22,35 +22,21 @@ type PointRow = {
   disagree_percent: number; // 0-100
 };
 
-export default function StudiesTimeSeries() {
-  const [months, setMonths] = useState<string[]>([]);
-  const [selectedMonth, setSelectedMonth] = useState<string | null>(null);
-  const [monthsLoading, setMonthsLoading] = useState(false);
+// The month list comes from the attending RPR page, which fetches it once for
+// both tabs (it used to be refetched every time a tab was shown).
+export default function StudiesTimeSeries({ months, monthsLoading }: { months: string[]; monthsLoading: boolean }) {
+  const [selectedMonth, setSelectedMonth] = useState<string | null>(months[0] ?? null);
   
   const [rows, setRows] = useState<PointRow[]>([]);
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   // no per-trainee lines: only overall averages
 
-  // fetch months
+
+  // Default to the newest month once the list arrives.
   useEffect(() => {
-    let mounted = true;
-    setMonthsLoading(true);
-    fetch('/api/rpr/residency/months', { credentials: 'same-origin', headers: { Accept: 'application/json' } })
-      .then(r => r.json())
-      .then((payload) => {
-        if (!mounted) return;
-        if (payload && payload.success && Array.isArray(payload.data)) {
-          const list = payload.data as string[];
-          list.sort((a, b) => b.localeCompare(a));
-          setMonths(list);
-          if (list.length > 0) setSelectedMonth(list[0]);
-        }
-      })
-      .catch((e) => setError(String(e?.message || e)))
-      .finally(() => { if (mounted) setMonthsLoading(false); });
-    return () => { mounted = false; };
-  }, []);
+    if (!selectedMonth && months.length > 0) setSelectedMonth(months[0]);
+  }, [months, selectedMonth]);
 
   // no per-trainee cohort fetch: we only display overall avg line
 

@@ -1,38 +1,24 @@
 import { NextRequest, NextResponse } from 'next/server';
-import mysql from 'mysql2/promise';
+import { pool } from '@/lib/db';
 import { resolveProcedureAliasFromQuery, getProcTypesByIds } from '@/lib/procAliasLookup';
 import { findClosestProcTypes } from '@/lib/procConceptLookup';
-import { requireUser } from '@/lib/requireUser';
+import { requireUser, AuthError } from '@/lib/requireUser';
 
-const getConnection = async () => mysql.createConnection({
-    host: process.env.AWS_RDS_HOST,
-    user: process.env.AWS_RDS_USER,
-    password: process.env.AWS_RDS_PWD || process.env.AWS_RDS_PASS,
-    database: process.env.AWS_RDS_DB || 'powerscribe',
-});
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
 
 export async function GET(req: NextRequest, context: any) {
     const { params } = context || {};
     const resolvedParams = params && typeof (params as any).then === 'function' ? await params : params;
     try {
-        const me = await requireUser(['attending']);
+        await requireUser(['attending']);
 
-        const connection = await getConnection();
+        // Shared pool (named `connection` because the lookup helpers take it as one).
+        const connection = pool;
 
-        const [authRows] = await connection.execute('SELECT role, user_id FROM users WHERE username = ?', [me.username]);
-        const auth = Array.isArray(authRows) && (authRows as any)[0] ? (authRows as any)[0] : null;
-        if (!auth) {
-            await connection.end();
-            return NextResponse.json({ success: false, message: 'User not found' }, { status: 404 });
-        }
-        if (String(auth.role) !== 'attending') {
-            await connection.end();
-            return NextResponse.json({ success: false, message: 'Forbidden' }, { status: 403 });
-        }
 
         const traineeId = Number(resolvedParams?.id);
         if (!Number.isFinite(traineeId) || traineeId <= 0) {
-            await connection.end();
             return NextResponse.json({ success: false, message: 'Invalid trainee id' }, { status: 400 });
         }
 
@@ -56,7 +42,6 @@ export async function GET(req: NextRequest, context: any) {
         );
         const rawUser = Array.isArray(userRows) && (userRows as any)[0] ? (userRows as any)[0] : null;
         if (!rawUser) {
-            await connection.end();
             return NextResponse.json({ success: false, message: 'Trainee not found' }, { status: 404 });
         }
 
@@ -98,7 +83,6 @@ export async function GET(req: NextRequest, context: any) {
             // Attending already disambiguated in a prior request.
             const picked = await getProcTypesByIds(connection, requestedProcTypeIds);
             if (picked.length === 0) {
-                await connection.end();
                 return NextResponse.json({ success: false, message: 'No matching procedures for the given proc_type_ids' }, { status: 400 });
             }
             canonicalProcDescs = picked.map(p => p.proc_desc);
@@ -110,7 +94,6 @@ export async function GET(req: NextRequest, context: any) {
                 // Short-circuit: don't run the procedure query at all yet — ask
                 // the attending to pick first, same UX pattern as an ambiguous
                 // trainee-name resolution.
-                await connection.end();
                 return NextResponse.json({
                     success: true,
                     disambiguation: {
@@ -226,7 +209,6 @@ export async function GET(req: NextRequest, context: any) {
             const counts = new Map<number, number>(hist.map(h => [Number(h.proc_type_id), Number(h.n)]));
             const closest = await findClosestProcTypes(connection, q, { caseCounts: counts });
             if (closest.length > 0) {
-                await connection.end();
                 return NextResponse.json({
                     success: true,
                     disambiguation: { query: q, matchedAlias: null, closest: true, candidates: closest },
@@ -262,11 +244,13 @@ export async function GET(req: NextRequest, context: any) {
             total_reports: Number(stats.total_reports) || 0,
         };
 
-        await connection.end();
 
         return NextResponse.json({ success: true, user, procedures, stats: formattedStats });
     } catch (err) {
-        console.error('ROUTE ERROR:', err);  // add this line
-        return NextResponse.json({ success: false, message: 'Server error', error: (err as Error).message }, { status: 500 });
+        console.error('[trainee-detail]', err);
+        if (err instanceof AuthError) {
+            return NextResponse.json({ success: false, message: err.message }, { status: err.status });
+        }
+        return NextResponse.json({ success: false, message: 'Server error' }, { status: 500 });
     }
 }

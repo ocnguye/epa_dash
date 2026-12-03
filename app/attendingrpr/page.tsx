@@ -4,6 +4,7 @@ import React, { useEffect, useRef, useState } from 'react';
 import DashboardToggle from '../../components/DashboardToggle';
 import { useRouter } from 'next/navigation';
 import dynamic from 'next/dynamic';
+import SignOutButton from '@/components/SignOutButton';
 
 const ResidencyAnalyticsWrapper = dynamic(() => import('../../components/ResidencyAnalytics'), { ssr: false });
 const StudiesTimeSeriesWrapper = dynamic(() => import('../../components/StudiesTimeSeries'), { ssr: false });
@@ -42,7 +43,9 @@ export default function AttendingRprPage() {
 
   useEffect(() => {
     (async () => {
-      const res = await fetch('/api/dashboard');
+      // /api/user is a single-row lookup; /api/dashboard (used before) also ran the
+      // trainee procedure log and a program-wide evaluator aggregate this page never shows.
+      const res = await fetch('/api/user');
       if (!res.ok) return router.push('/');
       const data = await res.json();
       if (!data.user || data.user.role !== 'attending') {
@@ -52,6 +55,25 @@ export default function AttendingRprPage() {
       }
     })();
   }, [router]);
+
+  // RPR month list, fetched once here and shared by both tabs. Each tab used to
+  // fetch it itself, again on every tab switch because tabs remount.
+  const [rprMonths, setRprMonths] = useState<string[]>([]);
+  const [rprMonthsLoading, setRprMonthsLoading] = useState(true);
+  useEffect(() => {
+    let mounted = true;
+    fetch('/api/rpr/residency/months', { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+      .then(r => r.json())
+      .then((payload) => {
+        if (!mounted) return;
+        if (payload && payload.success && Array.isArray(payload.data)) {
+          setRprMonths((payload.data as string[]).slice().sort((a, b) => b.localeCompare(a))); // newest first
+        }
+      })
+      .catch(() => {})
+      .finally(() => { if (mounted) setRprMonthsLoading(false); });
+    return () => { mounted = false; };
+  }, []);
 
   // Profile modal state (match other dashboards)
   const [showProfileModal, setShowProfileModal] = useState(false);
@@ -118,12 +140,8 @@ export default function AttendingRprPage() {
         setProfileError(data?.message || 'Failed to update profile');
       } else {
         setProfileSuccess(data?.message || 'Profile updated');
-        // refresh current user info
-        const meRes = await fetch('/api/dashboard');
-        if (meRes.ok) {
-          const me = await meRes.json();
-          setCurrentUser(me.user || null);
-        }
+        // The PATCH response carries the updated user; no second request needed.
+        if (data?.user) setCurrentUser(data.user);
         setTimeout(() => closeProfileModal(), 900);
       }
     } catch (err: any) {
@@ -203,8 +221,7 @@ export default function AttendingRprPage() {
               </svg>
               Edit Profile
             </button>
-            <button
-              onClick={async () => { try { await fetch('/api/logout', { method: 'POST' }); } finally { router.push('/'); } }}
+            <SignOutButton
               style={{
                 background: 'linear-gradient(135deg, #ff6b6b, #ee5a52)',
                 color: '#fff',
@@ -245,7 +262,7 @@ export default function AttendingRprPage() {
                 <line x1="21" y1="12" x2="9" y2="12"/>
               </svg>
               Logout
-            </button>
+            </SignOutButton>
           </div>
         </div>
 
@@ -420,8 +437,8 @@ export default function AttendingRprPage() {
                   boxSizing: 'border-box',
                 }}
               >
-                {activeTab === 'Residency Analytics' && <ResidencyAnalyticsWrapper />}
-                {activeTab === 'Studies Time Series' && <StudiesTimeSeriesWrapper />}
+                {activeTab === 'Residency Analytics' && <ResidencyAnalyticsWrapper months={rprMonths} monthsLoading={rprMonthsLoading} />}
+                {activeTab === 'Studies Time Series' && <StudiesTimeSeriesWrapper months={rprMonths} monthsLoading={rprMonthsLoading} />}
               </div>
             </div>
           </div>

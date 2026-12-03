@@ -9,34 +9,30 @@ export async function GET(req: NextRequest) {
     try {
         const me = await requireUser();
 
-        // ── Authenticated user ──
-        const [userRows] = await pool.execute(
-            `SELECT user_id, first_name, last_name, role, username, preferred_name, pgy, pgy_note
-             FROM users
-             WHERE user_id = ?`,
-            [me.userId]
-        );
-        if (!Array.isArray(userRows) || userRows.length === 0) {
-            return NextResponse.json(
-                { success: false, message: 'User not found' },
-                { status: 404 }
-            );
-        }
-
-        const rawUser = userRows[0] as any;
+        // ── Authenticated user (requireUser already loaded the profile row) ──
         const user = {
-            user_id:        Number(rawUser.user_id),
-            username:       rawUser.username,
-            first_name:     rawUser.first_name     ?? null,
-            last_name:      rawUser.last_name      ?? null,
-            preferred_name: rawUser.preferred_name
-                ? String(rawUser.preferred_name).trim()
-                : null,
-            role:           rawUser.role           ?? null,
-            pgy:            rawUser.pgy != null ? Number(rawUser.pgy) : null,
-            pgy_note:       rawUser.pgy_note     ?? null,
+            user_id:        Number(me.userId),
+            username:       me.username,
+            first_name:     me.firstName,
+            last_name:      me.lastName,
+            preferred_name: me.preferredName ? String(me.preferredName).trim() : null,
+            role:           me.role ?? null,
+            pgy:            me.pgy,
+            pgy_note:       me.pgyNote,
         };
         const user_id = user.user_id;
+
+        // ── Fast path: ?proc=X only needs the peer-cohort average ────────────
+        // The trainee dashboard calls this when a procedure filter changes and
+        // reads only stats.cohort_avg_epa, so skip the procedure log, the
+        // evaluator aggregate and the trainee stats.
+        const procParam = req.nextUrl?.searchParams.get('proc') ?? null;
+        if (procParam && procParam.trim() !== '' && procParam !== 'all') {
+            return NextResponse.json({
+                user,
+                stats: { cohort_avg_epa: await cohortAvgEpa(user.pgy, user_id, procParam) },
+            });
+        }
 
 
         // ── Procedures for this trainee ───────────────────────────────────────
@@ -268,44 +264,7 @@ export async function GET(req: NextRequest) {
         };
 
         // ── Cohort average EPA (same PGY, excluding this trainee) ─────────────
-        let cohortAvg = 0;
-        try {
-            if (user.pgy !== null) {
-                const procFilter = req.nextUrl?.searchParams.get('proc') ?? null;
-
-                // Cohort average is computed through report_participants so the
-                // join path is consistent with the rest of the query.
-                let cohortSql = `
-                    SELECT COALESCE(ROUND(AVG(es2.epa_score), 2), 0) AS cohort_avg_epa
-                    FROM   report_participants rp2
-                    JOIN   users u2   ON u2.user_id = rp2.user_id
-                    JOIN   reports r2 ON r2.ReportID = rp2.report_id
-                    LEFT   JOIN epa_scores es2
-                               ON es2.report_participant_id = rp2.id
-                    WHERE  rp2.role   = 'trainee'
-                    AND    u2.pgy     = ?
-                    AND    u2.user_id != ?`;
-
-                const cohortParams: any[] = [user.pgy, user_id];
-
-                if (procFilter && procFilter.trim() !== '' && procFilter !== 'all') {
-                    cohortSql += ` AND (
-                        r2.ProcedureCodeList LIKE ?
-                        OR r2.ProcedureDescList LIKE ?
-                    )`;
-                    cohortParams.push(
-                        `%${procFilter.trim()}%`,
-                        `%${procFilter.trim()}%`
-                    );
-                }
-
-                const [cohortRows] = await pool.execute(cohortSql, cohortParams);
-                cohortAvg = Number((cohortRows as any[])[0]?.cohort_avg_epa) || 0;
-            }
-        } catch (e) {
-            console.error('Cohort avg query failed:', e);
-        }
-        formattedStats.cohort_avg_epa = cohortAvg;
+        formattedStats.cohort_avg_epa = await cohortAvgEpa(user.pgy, user_id, null);
 
         return NextResponse.json({
             user,
@@ -332,5 +291,36 @@ export async function GET(req: NextRequest) {
             { success: false, message: 'Server error' },
             { status: 500 }
         );
+    }
+}
+// Peer-cohort average EPA: trainees with the same PGY, excluding this trainee,
+// optionally narrowed to reports whose procedure code/description contains `procFilter`.
+// Computed through report_participants so the join path matches the rest of the route.
+async function cohortAvgEpa(pgy: number | null, userId: number, procFilter: string | null): Promise<number> {
+    if (pgy === null) return 0;
+    try {
+        let cohortSql = `
+            SELECT COALESCE(ROUND(AVG(es2.epa_score), 2), 0) AS cohort_avg_epa
+            FROM   report_participants rp2
+            JOIN   users u2   ON u2.user_id = rp2.user_id
+            JOIN   reports r2 ON r2.ReportID = rp2.report_id
+            LEFT   JOIN epa_scores es2
+                       ON es2.report_participant_id = rp2.id
+            WHERE  rp2.role   = 'trainee'
+            AND    u2.pgy     = ?
+            AND    u2.user_id != ?`;
+        const cohortParams: any[] = [pgy, userId];
+        if (procFilter && procFilter.trim() !== '' && procFilter !== 'all') {
+            cohortSql += ` AND (
+                r2.ProcedureCodeList LIKE ?
+                OR r2.ProcedureDescList LIKE ?
+            )`;
+            cohortParams.push(`%${procFilter.trim()}%`, `%${procFilter.trim()}%`);
+        }
+        const [cohortRows] = await pool.execute(cohortSql, cohortParams);
+        return Number((cohortRows as any[])[0]?.cohort_avg_epa) || 0;
+    } catch (e) {
+        console.error('Cohort avg query failed:', e);
+        return 0;
     }
 }

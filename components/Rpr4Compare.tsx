@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useEffect, useState } from 'react';
+import React from 'react';
 
 type Stats = {
   total_with_rpr: number;
@@ -8,33 +8,17 @@ type Stats = {
   disagree_percent: number;
 };
 
-export default function Rpr4Compare({ score = 4, setScore }: { score?: number | null; setScore?: (n: number | null) => void }) {
-  const [loading, setLoading] = useState(true);
-  const [error, setError] = useState<string | null>(null);
-  const [trainee, setTrainee] = useState<Stats | null>(null);
-  const [overall, setOverall] = useState<Stats | null>(null);
+export type RprCohortResult = {
+  loading: boolean;
+  error: string | null;
+  data: any | null; // /api/rpr/cohort `data`: { trainee, overall, trainees, cohort_percent, overall_percent }
+};
 
-  useEffect(() => {
-    let mounted = true;
-    setLoading(true);
-    const url = `/api/rpr/aggregate${typeof score === 'number' ? `?score=${score}` : ''}`;
-    console.debug('[RprRpr4Compare] fetch', url, 'score:', score);
-    fetch(url, { credentials: 'same-origin', headers: { Accept: 'application/json' } })
-      .then(r => r.json())
-      .then((payload) => {
-        if (!mounted) return;
-        if (payload && payload.success && payload.data) {
-          setTrainee(payload.data.trainee || null);
-          setOverall(payload.data.overall || null);
-        } else {
-          setError(payload?.message || 'Unexpected API response');
-        }
-      })
-      .catch((e) => setError(String(e?.message || e)))
-      .finally(() => { if (mounted) setLoading(false); });
-
-    return () => { mounted = false; };
-  }, [score]);
+// Display-only: the page fetches /api/rpr/cohort once and shares it with RprCohortChart.
+export default function Rpr4Compare({ score = 4, setScore, result }: { score?: number | null; setScore?: (n: number | null) => void; result: RprCohortResult }) {
+  const { loading, error } = result;
+  const trainee: Stats | null = result.data?.trainee ?? null;
+  const overall: Stats | null = result.data?.overall ?? null;
 
   if (loading) return <div style={{ padding: 12, background: '#fff', borderRadius: 8 }}>Loading…</div>;
   if (error) return <div style={{ padding: 12, background: '#fff', borderRadius: 8, color: 'red' }}>{error}</div>;

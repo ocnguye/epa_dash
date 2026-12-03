@@ -3,10 +3,11 @@
 import React, { useEffect, useState, useMemo } from 'react';
 import { useRouter } from 'next/navigation';
 import RprTable from '../../components/RprTable';
-import Rpr4Compare from '../../components/Rpr4Compare';
+import Rpr4Compare, { type RprCohortResult } from '../../components/Rpr4Compare';
 import RprCohortChart from '../../components/RprCohortChart';
 import RprBreakdown from '../../components/RprBreakdown';
 import DashboardToggle from '../../components/DashboardToggle';
+import SignOutButton from '@/components/SignOutButton';
 
 type Row = Record<string, any>;
 
@@ -27,6 +28,24 @@ export default function RprDashPage() {
     // chart and the Compare control; Breakdown and the Table remain
     // independently controlled.
     const [cohortScore, setCohortScore] = useState<number | null>(4);
+
+    // One /api/rpr/cohort request per score, shared by the Cohort chart and the
+    // Compare card (they used to fetch /api/rpr/cohort and /api/rpr/aggregate separately).
+    const [cohortResult, setCohortResult] = useState<RprCohortResult>({ loading: true, error: null, data: null });
+    useEffect(() => {
+        let mounted = true;
+        setCohortResult(prev => ({ ...prev, loading: true, error: null }));
+        const url = `/api/rpr/cohort${(typeof cohortScore === 'number' && cohortScore > 0) ? `?score=${cohortScore}` : ''}`;
+        fetch(url, { credentials: 'same-origin', headers: { Accept: 'application/json' } })
+            .then(r => r.json())
+            .then((payload) => {
+                if (!mounted) return;
+                if (payload && payload.success && payload.data) setCohortResult({ loading: false, error: null, data: payload.data });
+                else setCohortResult({ loading: false, error: payload?.message || 'Unexpected API response', data: null });
+            })
+            .catch((e) => { if (mounted) setCohortResult({ loading: false, error: String(e?.message || e), data: null }); });
+        return () => { mounted = false; };
+    }, [cohortScore]);
 
     const filteredRows = useMemo(() => {
         // Timeline filter removed — return all rows for the RPR dashboard
@@ -127,10 +146,8 @@ export default function RprDashPage() {
                 setProfileError(data?.message || 'Failed to update profile');
             } else {
                 setProfileSuccess(data?.message || 'Profile updated');
-                // refresh header user info
-                const ur = await fetch('/api/user');
-                const up = await ur.json();
-                if (up && up.success && up.user) setUser(up.user);
+                // The PATCH response carries the updated user; no second request needed.
+                if (data?.user) setUser(data.user);
                 setTimeout(() => setShowProfileModal(false), 800);
             }
         } catch (err: any) {
@@ -220,8 +237,7 @@ export default function RprDashPage() {
                             Edit Profile
                         </button>
 
-                        <button
-                            onClick={async () => { try { await fetch('/api/logout', { method: 'POST' }); } finally { router.push('/'); } }}
+                        <SignOutButton
                             style={{
                                 background: 'linear-gradient(135deg, #ff6b6b, #ee5a52)',
                                 color: '#fff',
@@ -263,7 +279,7 @@ export default function RprDashPage() {
                                 <line x1="21" y1="12" x2="9" y2="12"/>
                             </svg>
                             Logout
-                        </button>
+                        </SignOutButton>
                     </div>
                 </div>
 
@@ -277,10 +293,10 @@ export default function RprDashPage() {
                             <>
                                 <div style={{ display: 'grid', gridTemplateColumns: '1fr 320px', gap: 12, alignItems: 'stretch', marginTop: 8 }}>
                                     <div style={{ minWidth: 0, minHeight: 520, height: '100%' }}>
-                                        <RprCohortChart score={cohortScore} />
+                                        <RprCohortChart score={cohortScore} result={cohortResult} />
                                     </div>
                                     <div style={{ minHeight: 560, height: '100%' }}>
-                                        <Rpr4Compare score={cohortScore} setScore={setCohortScore} />
+                                        <Rpr4Compare score={cohortScore} setScore={setCohortScore} result={cohortResult} />
                                     </div>
                                 </div>
 
@@ -289,7 +305,7 @@ export default function RprDashPage() {
                                         <RprBreakdown />
                                     </div>
                                     <div style={{ minHeight: 560, height: '100%' }}>
-                                        <RprTable rows={filteredRows} />
+                                        <RprTable rows={filteredRows} user={user} />
                                     </div>
                                 </div>
                             </>

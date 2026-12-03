@@ -1,12 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
-import mysql from 'mysql2/promise';
+import { pool } from '@/lib/db';
+import { requireUser, AuthError } from '@/lib/requireUser';
 
-const getConnection = async () => mysql.createConnection({
-  host: process.env.AWS_RDS_HOST,
-  user: process.env.AWS_RDS_USER,
-  password: process.env.AWS_RDS_PWD || process.env.AWS_RDS_PASS,
-  database: process.env.AWS_RDS_DB || 'powerscribe',
-});
+export const runtime = 'nodejs';
+export const dynamic = 'force-dynamic';
 
 // Returns time-series counts for the current residency (based on logged-in user's pgy).
 // Query params:
@@ -14,8 +11,7 @@ const getConnection = async () => mysql.createConnection({
 // - score=1..4 optional filter used to compute disagree_count (defaults to 4)
 export async function GET(req: NextRequest) {
   try {
-    const username = req.cookies.get('username')?.value;
-    if (!username) return NextResponse.json({ success: false, message: 'Not authenticated' }, { status: 401 });
+    await requireUser();
 
   const range = (req.nextUrl.searchParams.get('range') || 'week').toLowerCase();
   const scoreParam = req.nextUrl.searchParams.get('score');
@@ -25,7 +21,6 @@ export async function GET(req: NextRequest) {
       return NextResponse.json({ success: false, message: 'Invalid score parameter' }, { status: 400 });
     }
 
-    const conn = await getConnection();
 
     // Residency is fixed to PGY6 per requirement
     const myPgy = 6;
@@ -43,13 +38,11 @@ export async function GET(req: NextRequest) {
       // Expect format YYYY-MM
       const m = monthParam.match(/^(\d{4})-(\d{2})$/);
       if (!m) {
-        await conn.end();
         return NextResponse.json({ success: false, message: 'Invalid month parameter; expected YYYY-MM' }, { status: 400 });
       }
       const year = Number(m[1]);
       const mon = Number(m[2]);
       if (mon < 1 || mon > 12) {
-        await conn.end();
         return NextResponse.json({ success: false, message: 'Invalid month parameter; month out of range' }, { status: 400 });
       }
   const startDate = new Date(year, mon - 1, 1);
@@ -111,7 +104,7 @@ export async function GET(req: NextRequest) {
       `;
     }
 
-    const [rows] = await conn.execute(sql, [myPgy]) as [any[], any];
+    const [rows] = await pool.execute(sql, [myPgy]) as [any[], any];
 
     // Build a map of date->{counts} and fill missing dates across the window with zeros
     const resultsMap: Record<string, any> = {};
@@ -147,9 +140,12 @@ export async function GET(req: NextRequest) {
       out.push(row);
     }
 
-    await conn.end();
     return NextResponse.json({ success: true, data: out });
   } catch (err) {
+    if (err instanceof AuthError) {
+      return NextResponse.json({ success: false, message: err.message }, { status: err.status });
+    }
+    console.error('RPR residency error', err);
     return NextResponse.json({ success: false, message: 'Server error', error: (err as Error).message }, { status: 500 });
   }
 }

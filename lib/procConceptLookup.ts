@@ -13,7 +13,10 @@
 //
 // Tables: proc_concepts, proc_type_concepts (see proc_concepts_seed.sql).
 
-import type { Connection } from 'mysql2/promise';
+import type { Pool } from 'mysql2/promise';
+
+// Accepts the shared pool from @/lib/db (only .execute is used).
+type Connection = Pick<Pool, 'execute'>;
 
 export interface ClosestProcCandidate {
   proc_type_id: number;

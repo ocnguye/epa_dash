@@ -32,7 +32,7 @@ interface ReportDetailRow {
 
 export async function GET(req: NextRequest) {
     try {
-        await requireUser(['admin']);
+        const me = await requireUser(['admin']);
 
         // ── Query 1: Per-attending provision summary ──────────────────────────
         const [summaryRows] = await pool.execute(`
@@ -208,6 +208,16 @@ export async function GET(req: NextRequest) {
         const totalMissingEpa = Number((missingRows as any[])[0]?.total_missing_epa ?? 0);
 
         return NextResponse.json({
+            // The signed-in admin, for the page header and profile form (saves a separate request).
+            user: {
+                user_id: Number(me.userId),
+                username: me.username,
+                first_name: me.firstName,
+                last_name: me.lastName,
+                preferred_name: me.preferredName,
+                role: me.role,
+                pgy: me.pgy,
+            },
             success: true,
             summary,
             details: detailsByAttending,

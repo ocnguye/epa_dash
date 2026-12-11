@@ -14,7 +14,7 @@ export async function GET() {
 
   // Dev password session: no SSO identity in the cookie
   if (!s.identityId) {
-    if (process.env.ALLOW_PASSWORD_LOGIN === 'true' && s.userId) {
+    if (process.env.NODE_ENV !== 'production' && process.env.ALLOW_PASSWORD_LOGIN === 'true' && s.userId) {
       const [r] = await pool.execute(
         `SELECT ${COLS} FROM users u WHERE u.user_id = ? AND u.role IS NOT NULL`,
         [s.userId],

@@ -118,7 +118,7 @@ const normName = s => (s || '').trim().replace(/\s+/g, ' ').toLowerCase();
 // "Fellows", " attendings: " -> "fellows", "attendings"
 const labelKey = v => lc(str(v)).replace(/[\s:]+$/g, '').replace(/^\s+/, '');
 
-function readRows(filePath, sheetName, skipLabels) {
+function readRows(filePath, sheetName, skipLabels, allowAdmin) {
   const wb = xlsx.readFile(filePath);
   const name = sheetName || wb.SheetNames[0];
   const ws = wb.Sheets[name];
@@ -170,6 +170,9 @@ function readRows(filePath, sheetName, skipLabels) {
     if (!row.last_name) row.errors.push('last_name is empty');
     if (!ROLES.includes(row.role)) row.errors.push(`role must be one of ${ROLES.join('/')} (got "${o.role ?? ''}")`);
     if (row.email && !/^[^@\s]+@[^@\s]+$/.test(row.email)) row.errors.push(`email "${row.email}" doesn't look valid`);
+
+    // An admin row with an email is auto-linked at that person's first SSO sign-in.
+    if (row.role === 'admin' && !allowAdmin) row.errors.push('admin rows grant admin access; pass --allow-admin if this is intended');
 
     // Attendings have no PGY: the pgy and pgy_note cells are ignored entirely
     // (not validated, not written), so stray values there never raise warnings.
@@ -345,6 +348,7 @@ async function main() {
     .option('sheet', { type: 'string', describe: 'sheet name (default: first sheet)' })
     .option('keep-names', { type: 'boolean', default: false, describe: 'never change first/last name on existing users' })
     .option('strict', { type: 'boolean', default: false, describe: 'with --write: save nothing if any row has a problem' })
+    .option('allow-admin', { type: 'boolean', default: false, describe: 'accept rows with role admin (they get admin access at first SSO sign-in)' })
     .option('skip-label', { type: 'array', default: [], describe: 'extra placeholder label to ignore (repeatable); Fellows/Attendings are always ignored' })
     .check(a => {
       if (!a['dry-run'] && !a.write) throw new Error('Must pass --dry-run or --write');
@@ -357,7 +361,7 @@ async function main() {
 
   const skipLabels = new Set([...DEFAULT_SKIP_LABELS, ...argv['skip-label'].map(labelKey)].filter(Boolean));
 
-  const { rows, sheetName, ignored } = readRows(argv._[0], argv.sheet, skipLabels);
+  const { rows, sheetName, ignored } = readRows(argv._[0], argv.sheet, skipLabels, argv['allow-admin']);
   flagSheetDuplicates(rows);
   console.log(`Read ${rows.length} rows from sheet "${sheetName}" (${opts.dryRun ? 'DRY RUN' : 'WRITE'})`);
   for (const ig of ignored) console.log(`[IGNORED] row ${ig.rowNum}: placeholder "${ig.text}"`);

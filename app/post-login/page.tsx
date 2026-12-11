@@ -2,10 +2,12 @@
 
 import { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
+import SignOutButton from '@/components/SignOutButton';
 
 export default function PostLogin() {
     const router = useRouter();
     const [error, setError] = useState('');
+    const [pending, setPending] = useState(false); // signed in with SSO, but no active profile
 
     useEffect(() => {
         (async () => {
@@ -22,7 +24,8 @@ export default function PostLogin() {
                 const data = await res.json();
 
                 if (!data.authenticated) {
-                    router.replace(data.accounts?.length ? '/select-account' : '/?error=not_authorized');
+                    if (data.accounts?.length) router.replace('/select-account');
+                    else setPending(true);
                     return;
                 }
 
@@ -61,6 +64,11 @@ export default function PostLogin() {
                 <>
                     <p style={{ color: '#b91c1c' }}>{error}</p>
                     <a href="/" style={{ color: '#374151' }}>Back to login</a>
+                </>
+            ) : pending ? (
+                <>
+                    <p>Your user profile is currently being set up by an administrator. Please check back later.</p>
+                    <SignOutButton />
                 </>
             ) : (
                 <p>Signing you in…</p>

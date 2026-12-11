@@ -42,7 +42,7 @@ function toAuthed(u: any, identityId: number, authSessionId: string): AuthedUser
 export async function requireUser(allowed?: Role[]): Promise<AuthedUser> {
   const s = await getSession();
 
-      if (!s.identityId && process.env.ALLOW_PASSWORD_LOGIN === 'true' && s.userId) {
+      if (!s.identityId && process.env.NODE_ENV !== 'production' && process.env.ALLOW_PASSWORD_LOGIN === 'true' && s.userId) {
       const [rows] = await pool.execute(
         `SELECT ${USER_COLS} FROM users u WHERE u.user_id = ?`, [s.userId]);
       const u: any = (rows as any[])[0];

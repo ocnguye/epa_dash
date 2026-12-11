@@ -6,7 +6,8 @@
  * to report_participants. EPA scores are handled separately by extract_epa.js.
  *
  * Resolution order for each extracted name:
- *   1. users table (exact + transposition matching, role-scoped)
+ *   1. users table (exact + transposition matching, role-scoped; attending
+ *      and trainee profiles only: admin profiles are never report participants)
  *   2. user_name_aliases table (manually confirmed mappings from manual_resolve.js)
  *   3. Unresolved → written to unmatched_people.csv for manual_resolve.js
  *      (names that already exist in user_name_aliases are excluded from this file)
@@ -30,6 +31,7 @@ require('dotenv').config();
 const fs   = require('fs');
 const path = require('path');
 const mysql = require('mysql2/promise');
+const { splitUnlabeledScore } = require('./lib/unlabeled_score');
 const yargs = require('yargs/yargs');
 const { hideBin } = require('yargs/helpers');
 
@@ -240,6 +242,15 @@ function splitByKnownNames(val, knownLastNames) {
 // score(s) to the most recently seen trainee on this report instead.
 const STANDALONE_EPA_RE = /^(?:Trainee\s+)?EPA\s*[:#]/i;
 
+// Unlabeled score fallback ("Resident(s) PGY6/7: Samantha Lee 4", no "EPA"
+// label; see scripts/lib/unlabeled_score.js). A name never contains a digit,
+// so drop the score before matching the name. The score itself is not recorded
+// here: extract_epas.js sends it to manual review.
+function withoutUnlabeledScore(content) {
+  const u = splitUnlabeledScore(content);
+  return u ? u.name : content;
+}
+
 function extractTrainees(text, knownLastNames) {
   const fields = getPersonnelFields(text), results = [];
   const LABEL_RE = /^Resident(?:\(s\))?\s*(?:PGY\s*[\d\/\-]+\s*)?:\s*(.*)/i;
@@ -258,7 +269,7 @@ function extractTrainees(text, knownLastNames) {
     const field = fields[fi];
     const andCont = field.match(/^and\s+(.+)/i);
     if (andCont && lastWasResident) {
-      for (const {name,epas} of parseNameEpaPairs(andCont[1].trim(), knownLastNames)) {
+      for (const {name,epas} of parseNameEpaPairs(withoutUnlabeledScore(andCont[1].trim()), knownLastNames)) {
         const t = addPair(name, epas);
         if (t) lastTrainee = t;
       }
@@ -279,7 +290,7 @@ function extractTrainees(text, knownLastNames) {
         }
       }
 
-      for (const {name,epas} of parseNameEpaPairs(content, knownLastNames)) {
+      for (const {name,epas} of parseNameEpaPairs(withoutUnlabeledScore(content), knownLastNames)) {
         const t = addPair(name, epas);
         if (t) lastTrainee = t;
       }
@@ -343,9 +354,30 @@ async function buildUserCache(conn) {
   const [users] = await conn.execute(
     'SELECT user_id, first_name, last_name, preferred_name, role FROM users'
   );
+  // Only attending and trainee profiles can be on a report. Admin profiles are
+  // separate login accounts (one SSO identity can hold attending + trainee +
+  // admin profiles; see user_sso_links). Indexing an admin profile under both
+  // roles used to make its owner's name map to two user_ids in each role, so
+  // the key was marked ambiguous and dropped, and every new report naming that
+  // person went unmatched.
+  const fullNames = { attending: new Map(), trainee: new Map() }; // "first last" -> Set(uid)
   for (const r of users) {
-    const roles = (r.role==='attending'||r.role==='trainee') ? [r.role] : ['attending','trainee'];
-    for (const role of roles) index(r.user_id,r.first_name,r.last_name,r.preferred_name,role);
+    if (r.role !== 'attending' && r.role !== 'trainee') continue;
+    index(r.user_id,r.first_name,r.last_name,r.preferred_name,r.role);
+    for (const f of [r.first_name, r.preferred_name]) {
+      const k = `${(f||'').trim()} ${(r.last_name||'').trim()}`.trim().toLowerCase();
+      if (!f || !r.last_name) continue;
+      if (!fullNames[r.role].has(k)) fullNames[r.role].set(k, new Set());
+      fullNames[r.role].get(k).add(r.user_id);
+    }
+  }
+  // Same full name on two profiles in one role: those names can't be matched
+  // automatically (they go to the unmatched list for review). Say so, rather
+  // than dropping them silently.
+  for (const role of ['attending','trainee']) {
+    for (const [k, ids] of fullNames[role]) {
+      if (ids.size > 1) console.warn(`[WARN] "${k}" is the name of ${ids.size} ${role} profiles (user_ids ${[...ids].join(', ')}): reports naming it can't be matched automatically and will be listed for review.`);
+    }
   }
 
   // 2. Layer in manually confirmed aliases — these always win over ambiguous keys,

@@ -28,14 +28,15 @@ const loadLinks = async (identityId: number) => {
   return rows as any[];
 };
 
-// Rows not yet claimed by any identity. Admin rows are never auto-linked
-// (remove the `u.role <> 'admin'` line if you want them to be).
+// Rows not yet claimed by any identity. Admin rows link by email too, so an admin
+// row with an email grants access: import_masterusers.js refuses admin rows unless
+// --allow-admin is passed. The weaker username match below still skips admins.
 const findUnclaimedByEmail = async (email: string) => {
   const [r] = await pool.execute(
     `SELECT u.user_id, u.username, u.role FROM users u
      LEFT JOIN user_sso_links l ON l.user_id = u.user_id
      WHERE LOWER(TRIM(u.email)) = ?
-       AND l.link_id IS NULL AND u.role IS NOT NULL AND u.role <> 'admin'`,
+       AND l.link_id IS NULL AND u.role IS NOT NULL`,
     [email],
   );
   return r as any[];
@@ -69,6 +70,7 @@ export async function POST(req: NextRequest) {
     const uid = attr(profile, process.env.SAML_UID_ATTR)?.toLowerCase().replace(/@.*$/, '');
     const email = attr(profile, process.env.SAML_EMAIL_ATTR)?.toLowerCase();
     const displayName = attr(profile, process.env.SAML_NAME_ATTR);
+    const ppid = attr(profile, 'urn:oid:2.5.4.5') ?? attr(profile, 'ppid');
 
     if (!subject) {
       console.error('SAML: subject attribute not released');
@@ -91,6 +93,19 @@ export async function POST(req: NextRequest) {
       [profile.issuer, subject],
     );
     const identityId: number = (idRows as any[])[0].sso_identity_id;
+
+    // Record the PPID once, which also backfills identities created before the column
+    // existed. It is not used for matching, and a failure here must not block sign-in.
+    if (ppid) {
+      try {
+        await pool.execute(
+          `UPDATE sso_identities SET ppid = ? WHERE sso_identity_id = ? AND ppid IS NULL`,
+          [ppid, identityId],
+        );
+      } catch (e) {
+        console.error('SAML: could not save PPID:', (e as any)?.code);
+      }
+    }
 
     // 2. active links
     let links = await loadLinks(identityId);
@@ -136,8 +151,10 @@ export async function POST(req: NextRequest) {
     }
 
     // 4. route
+    // One dashboard: go straight there. Admins have two pages (dashboard and account
+    // linking), so they choose on /select-account, like people with several roles.
     const session = await getSession();
-    if (links.length === 1) {
+    if (links.length === 1 && links[0].role !== 'admin') {
       await startAuthSession(session, identityId, links[0]);
       return go('/post-login');
     }
@@ -155,7 +172,7 @@ export async function POST(req: NextRequest) {
     session.role = undefined;
     session.authSessionId = undefined;
     await session.save();
-    return go(links.length > 1 ? '/select-account' : '/?error=not_authorized');
+    return go(links.length > 0 ? '/select-account' : '/post-login');
   } catch (err) {
     console.error('SAML callback error:', (err as Error).message);
     return go('/?error=sso_failed');

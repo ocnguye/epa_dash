@@ -42,7 +42,8 @@ export default async function AccountLinkingPage() {
               <p style={{ margin: '0 0 6px 0' }}>
                 People sign in with their Emory login (<strong>SSO</strong>). That proves who they
                 are, but access comes from a <strong>profile</strong> with a role. Until an Emory
-                sign-in is connected to a profile, the person sees “account not set up.”
+                sign-in is connected to a profile, the person sees a
+                “profile is being set up” message.
               </p>
               <p style={{ margin: '0 0 6px 0' }}>
                 Pick a person below, then <strong>connect</strong> them to an existing profile or{' '}

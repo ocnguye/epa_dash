@@ -34,7 +34,7 @@ export default async function SelectAccountPage() {
   const accounts = rows as any[];
 
   if (accounts.length === 0) {
-    redirect('/?error=not_authorized');
+    redirect('/post-login'); // shows the "being set up" message
   }
 
   const adminAccount = accounts.find((a) => a.role === 'admin');

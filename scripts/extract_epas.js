@@ -8,9 +8,22 @@
  * Prerequisites: extract_personnel.js and manual_resolve.js must have run
  * first so that report_participants is populated.
  *
- * Unresolved cases (trainee found in text but no matching participant row,
- * or EPA label present but score is NR/missing) are written to:
- *   output/unmatched_epas.csv  → for manual_resolve_epa.js
+ * Unresolved cases are written to output/unmatched_epas.csv (column
+ * "reason") and never to epa_scores; propose_resolutions.js epas turns them
+ * into a review sheet:
+ *   no_participant_match - score found, but no trainee on the report matches
+ *   no_score             - EPA label present but NR/blank (nothing to record)
+ *   multiple_scores      - one trainee got more than one distinct score from
+ *                          the text (e.g. "EPA: 3, 4", or two EPA tokens)
+ *   conflicts_existing   - the trainee already has a different score on this
+ *                          report in epa_scores
+ *   unlabeled_score      - a score after a trainee's name with no "EPA" label
+ *                          ("Resident(s) PGY6/7: Samantha Lee 4"); see
+ *                          scripts/lib/unlabeled_score.js. Always reviewed,
+ *                          and dropped if the trainee also has a labeled score
+ * A trainee has at most one score per report, so only an unambiguous single
+ * score for a trainee with no score yet is inserted. A score that is already
+ * recorded is skipped. Existing rows are never updated or deleted.
  *
  * Usage:
  *   node scripts/extract_epa.js --dry-run [--limit N] [--report-id ID]
@@ -21,7 +34,8 @@
  *   --write        Commit to DB.
  *   --limit N      Reports to process (default 100; 0 = all).
  *   --report-id ID Single report by ReportID.
- *   --force        Overwrite existing epa_scores rows.
+ *   --force        No longer has any effect: a different existing score is
+ *                  always reported as conflicts_existing, never overwritten.
  */
 
 'use strict';
@@ -31,6 +45,7 @@ require('dotenv').config();
 const fs    = require('fs');
 const path  = require('path');
 const mysql = require('mysql2/promise');
+const { splitUnlabeledScore } = require('./lib/unlabeled_score');
 const yargs = require('yargs/yargs');
 const { hideBin } = require('yargs/helpers');
 
@@ -284,10 +299,12 @@ function extractEpaAssignments(text, participants, reportId, knownLastNames) {
   let lastWasResident = false;
   let lastMatchedParticipant = null;
 
-  // Deduplicate scores per participant within this report.
-  // A trainee should never have more than one EPA score per report —
-  // if the same participantId appears twice we warn and keep the first.
-  const seenParticipantIds = new Set();
+  // A trainee has at most one EPA score per report. Collect every score each
+  // participant gets from the text, then (at the end) keep it only if there is
+  // exactly one distinct score; otherwise report it as multiple_scores for
+  // manual review instead of guessing (this used to keep the first one).
+  const byParticipant = new Map(); // participant id -> { names: Set, epas: Set }
+  const unlabeled = [];            // { participant|null, name, score } for review only
 
   const normParticipants = participants.map(p => ({
     ...p,
@@ -319,10 +336,14 @@ function extractEpaAssignments(text, participants, reportId, knownLastNames) {
     // been named. Match the whole field as a name in that case so scope is
     // tracked correctly either way.
     if (anchors.length === 0) {
-      const namePart = c.replace(/\|/g, ' ').trim();
+      // Unlabeled score fallback: only reached when the field has no EPA
+      // label at all (the label-based parsing above found no anchors).
+      const u = splitUnlabeledScore(content);
+      const namePart = (u ? u.name : c.replace(/\|/g, ' ')).trim();
       if (namePart) {
         const participant = matchParticipant(namePart, normParticipants, knownLastNames);
         if (participant) lastMatchedParticipant = participant;
+        if (u) unlabeled.push({ participant, name: u.name, score: u.score });
       }
       return;
     }
@@ -353,15 +374,10 @@ function extractEpaAssignments(text, participants, reportId, knownLastNames) {
         continue;
       }
 
-      if (seenParticipantIds.has(participant.id)) {
-        console.warn(`[WARN] Duplicate EPA token for participant ${participant.id} (report ${reportId}, name "${namePart}") — skipping.`);
-        continue;
-      }
-      seenParticipantIds.add(participant.id);
-
-      for (const score of anchor.epas) {
-        scores.push({ participantId: participant.id, score });
-      }
+      if (!byParticipant.has(participant.id)) byParticipant.set(participant.id, { names: new Set(), epas: new Set() });
+      const acc = byParticipant.get(participant.id);
+      acc.names.add(namePart || '(continued)');
+      for (const score of anchor.epas) acc.epas.add(Number(score));
     }
   };
 
@@ -398,6 +414,29 @@ function extractEpaAssignments(text, participants, reportId, knownLastNames) {
     }
 
     lastWasResident = false;
+  }
+
+  // Unlabeled scores are never written automatically. A labeled score for the
+  // same trainee wins (the digit was then probably something else).
+  for (const u of unlabeled) {
+    if (u.participant && byParticipant.has(u.participant.id)) continue;
+    if (u.score === 'NR') {
+      if (u.participant) unmatched.push({ reason:'no_score', participantId:u.participant.id, rawName:u.name, reportId });
+      continue;
+    }
+    unmatched.push({ reason:'unlabeled_score', participantId:u.participant ? u.participant.id : '', rawName:u.name, reportId, epas:String(u.score) });
+  }
+
+  for (const [participantId, acc] of byParticipant) {
+    const distinct = [...acc.epas].sort((a, b) => a - b);
+    if (distinct.length === 1) {
+      scores.push({ participantId, score: distinct[0] });
+    } else {
+      unmatched.push({
+        reason: 'multiple_scores', participantId, reportId,
+        rawName: [...acc.names].join(' / '), epas: distinct.join('|'),
+      });
+    }
   }
 
   return { scores, unmatched };
@@ -475,24 +514,48 @@ async function buildLastNames(conn) {
 
 // ─── DB writes ────────────────────────────────────────────────────────────────
 
-async function writeScore(conn, participantId, score, force) {
-  if (force) {
-    await conn.execute(
-      `INSERT INTO epa_scores (report_participant_id, epa_score)
-       VALUES (${Number(participantId)}, ${Number(score)})
-       ON DUPLICATE KEY UPDATE
-         epa_score = IF(epa_score <=> VALUES(epa_score), epa_score, VALUES(epa_score))`
-    );
-    return 'written';
+async function writeScore(conn, participantId, score) {
+  // Callers only pass scores for participants with no score yet (see
+  // splitByExisting). The unique key (report_participant_id, epa_score) makes
+  // an exact repeat a no-op instead of a second row.
+  const [res] = await conn.execute(
+    `INSERT IGNORE INTO epa_scores (report_participant_id, epa_score) VALUES (?, ?)`,
+    [Number(participantId), Number(score)],
+  );
+  return res.affectedRows ? 'written' : 'skipped';
+}
+
+// Read-only: existing scores for these participants, as id -> Set(score).
+async function loadExistingScores(conn, participantIds) {
+  const out = new Map();
+  const ids = [...new Set(participantIds.map(Number))];
+  for (let i = 0; i < ids.length; i += 1000) {
+    const chunk = ids.slice(i, i + 1000);
+    const [rows] = await conn.query(
+      `SELECT report_participant_id, epa_score FROM epa_scores WHERE report_participant_id IN (?)`, [chunk]);
+    for (const r of rows) {
+      const k = Number(r.report_participant_id);
+      if (!out.has(k)) out.set(k, new Set());
+      out.get(k).add(Number(r.epa_score));
+    }
   }
-  const [existing] = await conn.execute(
-    `SELECT id FROM epa_scores WHERE report_participant_id=${Number(participantId)} AND epa_score=${Number(score)}`
-  );
-  if (existing.length) return 'skipped';
-  await conn.execute(
-    `INSERT INTO epa_scores (report_participant_id, epa_score) VALUES (${Number(participantId)}, ${Number(score)})`
-  );
-  return 'written';
+  return out;
+}
+
+// Split extracted scores into: to insert, already recorded, and conflicts
+// (trainee already has a different score on the report -> manual review).
+function splitByExisting(allScores, existing) {
+  const toWrite = [], already = [], conflicts = [];
+  for (const s of allScores) {
+    const have = existing.get(Number(s.participantId));
+    if (!have || !have.size) toWrite.push(s);
+    else if (have.has(Number(s.score)) && have.size === 1) already.push(s);
+    else conflicts.push({
+      reason: 'conflicts_existing', participantId: s.participantId, reportId: s.reportId,
+      rawName: '', epas: String(s.score), existing: [...have].sort().join('|'),
+    });
+  }
+  return { toWrite, already, conflicts };
 }
 
 // ─── Main ─────────────────────────────────────────────────────────────────────
@@ -529,11 +592,19 @@ async function main() {
     for (const u of unmatched) allUnmatched.push({...u});
   }
 
+  if (argv.force) console.warn('[WARN] --force has no effect: different existing scores are reported, never overwritten.');
+  // Read-only check against what is already recorded (dry run and write alike).
+  const existing = await loadExistingScores(conn, allScores.map(s => s.participantId));
+  const { toWrite, already, conflicts } = splitByExisting(allScores, existing);
+  allUnmatched.push(...conflicts);
+
   function printSummary(allScores, allUnmatched, byReport, knownLastNames, writeStats) {
     const totalScores            = allScores.length;
     const unmatchedNoScore       = allUnmatched.filter(u=>u.reason==='no_score').length;
     const unmatchedNoParticipant = allUnmatched.filter(u=>u.reason==='no_participant_match').length;
-    const totalAttempted         = totalScores + unmatchedNoParticipant;
+    const unmatchedMultiple      = allUnmatched.filter(u=>u.reason==='multiple_scores').length;
+    const unmatchedConflict      = allUnmatched.filter(u=>u.reason==='conflicts_existing').length;
+    const totalAttempted         = totalScores + unmatchedNoParticipant + unmatchedMultiple;
     const pct = (n,d) => d ? `${((n/d)*100).toFixed(1)}%` : 'n/a';
     const W=72, LINE='═'.repeat(W), DASH='─'.repeat(W);
     const row=(l,v)=>console.log(`  ${l.padEnd(38)} : ${v}`);
@@ -545,12 +616,17 @@ async function main() {
     row('  Assigned to participant', `${totalScores}  (${pct(totalScores, totalAttempted)})`);
     row('  No participant match',    `${unmatchedNoParticipant}  (${pct(unmatchedNoParticipant, totalAttempted)})`);
     console.log(DASH);
-    row('Total scores assigned',     totalScores);
+    row('  Multiple scores (review)', `${unmatchedMultiple}  (${pct(unmatchedMultiple, totalAttempted)})`);
+    row('  Unlabeled score (review)', allUnmatched.filter(u=>u.reason==='unlabeled_score').length);
+    console.log(DASH);
+    row('Single scores assigned',    totalScores);
+    row('  Already recorded',        already.length);
+    row('  Differ from recorded (review)', unmatchedConflict);
     if (writeStats) {
-      row('  Written to DB',         `${writeStats.written}  (${pct(writeStats.written, totalScores)})`);
-      row('  Already existed',       `${writeStats.skipped}  (${pct(writeStats.skipped, totalScores)})`);
+      row('  Written to DB',         writeStats.written);
+      if (writeStats.skipped) row('  Skipped at write time', writeStats.skipped);
     } else {
-      row('  Would be written',      `${totalScores}  (dry-run)`);
+      row('  Would be written',      `${toWrite.length}  (dry-run)`);
     }
     row('  NR / missing score',      unmatchedNoScore);
     if (writeStats?.errors) { console.log(DASH); row('Errors', writeStats.errors); }
@@ -561,11 +637,19 @@ async function main() {
   if (argv['dry-run']) {
     console.log('\n'+'═'.repeat(72));
     console.log('  DRY-RUN — EPA score assignments'); console.log('═'.repeat(72));
-    for (const s of allScores)
+    for (const s of toWrite)
       console.log(`  report=${s.reportId}  participant=${s.participantId}  score=${s.score}`);
-    if (allUnmatched.length) {
+    const forReview = allUnmatched.filter(u => ['multiple_scores','conflicts_existing','unlabeled_score'].includes(u.reason));
+    if (forReview.length) {
+      console.log('\n  For manual review (NOT written):');
+      for (const u of forReview)
+        console.log(`  report=${u.reportId}  participant=${u.participantId}  reason=${u.reason}  scores=${u.epas}` +
+          (u.existing ? `  recorded=${u.existing}` : '') + (u.rawName ? `  name="${u.rawName}"` : ''));
+    }
+    const rest = allUnmatched.filter(u => !forReview.includes(u));
+    if (rest.length) {
       console.log('\n  Unmatched:');
-      for (const u of allUnmatched)
+      for (const u of rest)
         console.log(`  report=${u.reportId}  reason=${u.reason}  name="${u.rawName||''}"  epas=${u.epas||''}`);
     }
     printSummary(allScores, allUnmatched, byReport, knownLastNames, null);
@@ -577,17 +661,17 @@ async function main() {
   let written=0, skipped=0, errors=0;
   const PROGRESS=500;
 
-  for (let i=0; i<allScores.length; i++) {
-    const {participantId, score, reportId} = allScores[i];
+  for (let i=0; i<toWrite.length; i++) {
+    const {participantId, score, reportId} = toWrite[i];
     try {
-      const status = await writeScore(conn, participantId, score, argv.force);
+      const status = await writeScore(conn, participantId, score);
       if (status==='written') written++; else skipped++;
     } catch(e) {
       errors++;
       console.error(`\n[ERROR] report=${reportId} participant=${participantId} score=${score}: ${e.message}`);
     }
-    if ((i+1)%PROGRESS===0||i+1===allScores.length)
-      process.stdout.write(`  ${i+1}/${allScores.length} — written: ${written}  skipped: ${skipped}  errors: ${errors}\r`);
+    if ((i+1)%PROGRESS===0||i+1===toWrite.length)
+      process.stdout.write(`  ${i+1}/${toWrite.length} — written: ${written}  skipped: ${skipped}  errors: ${errors}\r`);
   }
 
   await conn.end();
@@ -603,14 +687,17 @@ async function main() {
 
   const unmatchedFile = 'unmatched_epas.csv';
   writeCSV(path.join(OUTPUT_DIR, unmatchedFile),
-    allUnmatched.map(u=>({reportId:u.reportId,participantId:u.participantId||'',reason:u.reason,rawName:u.rawName||'',epas:u.epas||''})),
-    ['reportId','participantId','reason','rawName','epas']
+    allUnmatched.map(u=>({reportId:u.reportId,participantId:u.participantId||'',reason:u.reason,rawName:u.rawName||'',epas:u.epas||'',existing:u.existing||''})),
+    ['reportId','participantId','reason','rawName','epas','existing']
   );
   console.log(`[INFO] ${unmatchedFile}: ${allUnmatched.length} rows`);
   console.log(`[INFO]   no_participant_match : ${unmatchedNoParticipant}`);
   console.log(`[INFO]   no_score (NR/blank)  : ${unmatchedNoScore}`);
+  console.log(`[INFO]   multiple_scores      : ${allUnmatched.filter(u=>u.reason==='multiple_scores').length}`);
+  console.log(`[INFO]   conflicts_existing   : ${allUnmatched.filter(u=>u.reason==='conflicts_existing').length}`);
+  console.log(`[INFO]   unlabeled_score      : ${allUnmatched.filter(u=>u.reason==='unlabeled_score').length}`);
   if (allUnmatched.length)
-    console.log(`[INFO] Next: node scripts/manual_resolve_epa.js --input output/${unmatchedFile}`);
+    console.log(`[INFO] Next: node scripts/propose_resolutions.js epas`);
 }
 
 if (require.main===module) main().catch(err=>{console.error('\n[FATAL]',err.message);process.exit(1);});

@@ -91,11 +91,6 @@ export default function AdminDash() {
     const [sortField, setSortField] = useState<'name' | 'rate' | 'with_epa' | 'missing' | 'avg_score'>('rate');
     const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
 
-    const [showProfileModal, setShowProfileModal] = useState(false);
-    const [profileForm, setProfileForm] = useState({ username: '', password: '', confirm_password: '', preferred_name: '', first_name: '', last_name: '' });
-    const [profileLoading, setProfileLoading] = useState(false);
-    const [profileError, setProfileError] = useState('');
-    const [profileSuccess, setProfileSuccess] = useState('');
 
     useEffect(() => {
         const load = async () => {
@@ -227,8 +222,6 @@ export default function AdminDash() {
                     .az-detail-row { grid-template-columns: 1fr !important; gap: 4px !important; padding: 12px 0 !important; }
                     .az-detail-row-score { justify-content: flex-start !important; text-align: left !important; }
 
-                    .az-modal { width: 92vw !important; padding: 16px !important; }
-                    .az-modal-namegrid { grid-template-columns: 1fr !important; }
                 }
                 @media (max-width: 480px) {
                     .az-metrics-left { grid-template-columns: 1fr !important; }
@@ -250,18 +243,6 @@ export default function AdminDash() {
                         </div>
                     </div>
                     <div className="az-header-actions" style={{ display: 'flex', gap: 12, alignItems: 'center' }}>
-                        <button
-                            className="az-header-btn"
-                            onClick={() => { setProfileError(''); setProfileSuccess(''); setProfileForm({ username: currentUser?.username ?? '', password: '', confirm_password: '', preferred_name: currentUser?.preferred_name ?? '', first_name: currentUser?.first_name ?? '', last_name: currentUser?.last_name ?? '' }); setShowProfileModal(true); }}
-                            style={headerBtnBase}
-                            onMouseEnter={e => { (e.currentTarget as HTMLButtonElement).style.transform = 'translateY(-1px)'; (e.currentTarget as HTMLButtonElement).style.boxShadow = '0 4px 8px rgba(0,0,0,0.08)'; }}
-                            onMouseLeave={e => { (e.currentTarget as HTMLButtonElement).style.transform = 'translateY(0)'; (e.currentTarget as HTMLButtonElement).style.boxShadow = '0 1px 2px rgba(0,0,0,0.04)'; }}
-                            title="Edit your account">
-                            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2" strokeLinecap="round" strokeLinejoin="round">
-                                <path d="M12 20h9" /><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4 12.5-12.5z" />
-                            </svg>
-                            Edit Profile
-                        </button>
                         <SignOutButton className="az-header-btn"
                             style={{ ...headerBtnBase, background: 'linear-gradient(135deg, #ff6b6b, #ee5a52)', color: '#fff', border: '1px solid rgba(55,65,81,0.08)' }}
                             onMouseEnter={e => { (e.currentTarget as HTMLButtonElement).style.transform = 'translateY(-1px)'; (e.currentTarget as HTMLButtonElement).style.boxShadow = '0 4px 8px rgba(238,90,82,0.4)'; }}
@@ -274,60 +255,6 @@ export default function AdminDash() {
                         </SignOutButton>
                     </div>
                 </div>
-
-                {/* ── Profile modal ── */}
-                {showProfileModal && (
-                    <div style={{ position: 'fixed', inset: 0, background: 'rgba(0,0,0,0.45)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 1000, padding: 16, boxSizing: 'border-box' }}>
-                        <div className="az-modal" style={{ width: 520, background: '#fff', borderRadius: 12, padding: 20, boxShadow: '0 12px 40px rgba(0,0,0,0.3)', maxWidth: '95%', maxHeight: '90vh', overflowY: 'auto', boxSizing: 'border-box' }}>
-                            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 8 }}>
-                                <h3 style={{ margin: 0, fontSize: 18, fontWeight: 700, color: '#374151' }}>Edit Profile</h3>
-                                <button onClick={() => setShowProfileModal(false)} style={{ background: 'transparent', border: 'none', fontSize: 20, cursor: 'pointer', color: '#888' }}>×</button>
-                            </div>
-                            <form onSubmit={async (e) => {
-                                e.preventDefault();
-                                setProfileError(''); setProfileSuccess('');
-                                if (profileForm.password && profileForm.password.length > 0 && profileForm.password.length < 8) { setProfileError('Password must be at least 8 characters'); return; }
-                                if (profileForm.password && profileForm.password !== profileForm.confirm_password) { setProfileError('New password and confirmation do not match'); return; }
-                                setProfileLoading(true);
-                                try {
-                                    const payload: any = {};
-                                    if (profileForm.username && profileForm.username !== currentUser?.username) payload.username = profileForm.username;
-                                    if (profileForm.password) payload.password = profileForm.password;
-                                    if (typeof profileForm.preferred_name !== 'undefined') payload.preferred_name = profileForm.preferred_name;
-                                    if (profileForm.first_name !== currentUser?.first_name) payload.first_name = profileForm.first_name;
-                                    if (profileForm.last_name !== currentUser?.last_name) payload.last_name = profileForm.last_name;
-                                    const res = await fetch('/api/user', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-                                    const data = await res.json();
-                                    if (!res.ok) { setProfileError(data?.message || 'Failed to update profile'); }
-                                    else {
-                                        setProfileSuccess(data?.message || 'Profile updated');
-                                        // The PATCH response carries the updated user; no second request needed.
-                                        if (data?.user) setCurrentUser(data.user);
-                                        setTimeout(() => setShowProfileModal(false), 900);
-                                    }
-                                } catch (err: any) { setProfileError(err?.message || 'Server error'); }
-                                finally { setProfileLoading(false); }
-                            }}>
-                                <div style={{ display: 'grid', gap: 12 }}>
-                                    <div className="az-modal-namegrid" style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12 }}>
-                                        <label style={{ fontSize: 13, color: '#333' }}>First name<input value={profileForm.first_name} onChange={e => setProfileForm(p => ({ ...p, first_name: e.target.value }))} style={{ width: '100%', marginTop: 6, padding: '8px 10px', borderRadius: 6, border: '1px solid #e6e6e6', boxSizing: 'border-box' }} placeholder="First name" /></label>
-                                        <label style={{ fontSize: 13, color: '#333' }}>Last name<input value={profileForm.last_name} onChange={e => setProfileForm(p => ({ ...p, last_name: e.target.value }))} style={{ width: '100%', marginTop: 6, padding: '8px 10px', borderRadius: 6, border: '1px solid #e6e6e6', boxSizing: 'border-box' }} placeholder="Last name" /></label>
-                                    </div>
-                                    <label style={{ fontSize: 13, color: '#333' }}>Username<input value={profileForm.username} onChange={e => setProfileForm(p => ({ ...p, username: e.target.value }))} style={{ width: '100%', marginTop: 6, padding: '8px 10px', borderRadius: 6, border: '1px solid #e6e6e6', boxSizing: 'border-box' }} placeholder="username" /></label>
-                                    <label style={{ fontSize: 13, color: '#333' }}>New password <span style={{ color: '#9ca3af', fontSize: 12, marginLeft: 6 }}>(leave blank to keep current)</span><input type="password" value={profileForm.password} onChange={e => setProfileForm(p => ({ ...p, password: e.target.value }))} style={{ width: '100%', marginTop: 6, padding: '8px 10px', borderRadius: 6, border: '1px solid #e6e6e6', boxSizing: 'border-box' }} placeholder="new password" /></label>
-                                    <label style={{ fontSize: 13, color: '#333' }}>Confirm new password<input type="password" value={profileForm.confirm_password} onChange={e => setProfileForm(p => ({ ...p, confirm_password: e.target.value }))} style={{ width: '100%', marginTop: 6, padding: '8px 10px', borderRadius: 6, border: '1px solid #e6e6e6', boxSizing: 'border-box' }} placeholder="confirm new password" /></label>
-                                    <label style={{ fontSize: 13, color: '#333' }}>Preferred / display name<input value={profileForm.preferred_name} onChange={e => setProfileForm(p => ({ ...p, preferred_name: e.target.value }))} style={{ width: '100%', marginTop: 6, padding: '8px 10px', borderRadius: 6, border: '1px solid #e6e6e6', boxSizing: 'border-box' }} placeholder="Preferred name" /></label>
-                                    {profileError && <div style={{ color: '#b91c1c', fontSize: 13 }}>{profileError}</div>}
-                                    {profileSuccess && <div style={{ color: '#166534', fontSize: 13 }}>{profileSuccess}</div>}
-                                    <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 6 }}>
-                                        <button type="button" onClick={() => setShowProfileModal(false)} style={{ padding: '8px 14px', borderRadius: 8, border: '1px solid #e6e6e6', background: '#fff', cursor: 'pointer' }}>Cancel</button>
-                                        <button type="submit" disabled={profileLoading} style={{ padding: '8px 14px', borderRadius: 8, border: 'none', background: 'linear-gradient(135deg, #3b82f6, #2563eb)', color: '#fff', cursor: 'pointer' }}>{profileLoading ? 'Saving...' : 'Save'}</button>
-                                    </div>
-                                </div>
-                            </form>
-                        </div>
-                    </div>
-                )}
 
                 {/* ── Loading / error ── */}
                 {loading ? (

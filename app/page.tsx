@@ -3,7 +3,8 @@
 import React, { useEffect, useState } from 'react';
 import { useRouter } from 'next/navigation';
 
-const PASSWORD_LOGIN_ENABLED = process.env.NEXT_PUBLIC_ENABLE_PASSWORD_LOGIN === 'true';
+const PASSWORD_LOGIN_ENABLED =
+    process.env.NODE_ENV !== 'production' && process.env.NEXT_PUBLIC_ENABLE_PASSWORD_LOGIN === 'true';
 
 const inputStyle: React.CSSProperties = {
     width: '100%',
@@ -50,9 +51,7 @@ export default function LoginPage() {
     useEffect(() => {
         const params = new URLSearchParams(window.location.search);
         const err = params.get('error');
-        if (err === 'not_authorized') {
-            setError('Your Emory account is not registered for this dashboard. Contact an administrator.');
-        } else if (err === 'sso_failed') {
+        if (err === 'sso_failed') {
             setError('Sign-in with Emory failed. Please try again.');
         } else if (err) {
             setError('Sign-in failed. Please try again.');

@@ -5,6 +5,11 @@
  * Extracts fluoroscopy time, dose, and CT DLP values from reports.ContentText
  * and writes them to the corresponding columns on the reports table.
  *
+ * Fill-only (scripts/lib/fill_only.js): a column is written only when it is
+ * empty. A stored value that differs from the newly parsed one is listed in
+ * the output and left unchanged, and a value the parser can't find never
+ * blanks a stored one.
+ *
  * Usage:
  *   node scripts/extract_fluoroscopy.js --dry-run [--limit N] [--report-id ID]
  *   node scripts/extract_fluoroscopy.js --write   [--limit N] [--report-id ID]
@@ -17,6 +22,11 @@ require('dotenv').config();
 const mysql = require('mysql2/promise');
 const yargs = require('yargs/yargs');
 const { hideBin } = require('yargs/helpers');
+const { planFill, fillUpdateSql } = require('./lib/fill_only');
+
+const FLUORO_COLS = ['fluoroscopy_time_raw', 'fluoroscopy_time_unit', 'fluoroscopy_time_minutes',
+                     'fluoroscopy_dose_raw', 'fluoroscopy_dose_value', 'fluoroscopy_dose_unit'];
+const NUMERIC_COLS = new Set(['fluoroscopy_time_minutes', 'fluoroscopy_dose_value']);
 
 function getRdsConfig() {
   const host = process.env.AWS_RDS_HOST, 
@@ -211,73 +221,74 @@ async function main() {
 
   console.log(`[INFO] ${extracted.length} report(s) have extractable values.`);
 
+  // Read-only: what is stored now, for the reports with extracted values.
+  const stored = new Map();
+  const ids = extracted.map(r => r.ReportID);
+  for (let i = 0; i < ids.length; i += 1000) {
+    const [rows] = await conn.query(
+      `SELECT ReportID, ${FLUORO_COLS.join(', ')} FROM reports WHERE ReportID IN (?)`, [ids.slice(i, i + 1000)]);
+    for (const r of rows) stored.set(String(r.ReportID), r);
+  }
+
+  const toFill = [], differs = [];
+  let unchanged = 0;
+  for (const { ReportID, fields } of extracted) {
+    const next = Object.fromEntries(FLUORO_COLS.map(c => [c, fields[c] ?? null]));
+    const plan = planFill(stored.get(String(ReportID)), next, NUMERIC_COLS);
+    if (Object.keys(plan.fill).length) toFill.push({ ReportID, fill: plan.fill });
+    else if (!plan.differs.length) unchanged++;
+    for (const d of plan.differs) differs.push({ ReportID, ...d });
+  }
+
+  const W = 72;
+  const summary = (wrote) => {
+    console.log('\n' + '═'.repeat(W));
+    console.log(wrote != null ? '  FLUOROSCOPY EXTRACTION COMPLETE (fill-only)' : '  DRY-RUN (fill-only)');
+    console.log('─'.repeat(W));
+    console.log(`  Reports processed                  : ${reports.length}`);
+    console.log(`  With extractable values            : ${extracted.length}`);
+    console.log(`  ${wrote != null ? 'Filled' : 'Would fill'} (column(s) empty)      : ${wrote ?? toFill.length}`);
+    console.log(`  Already the same                   : ${unchanged}`);
+    console.log(`  Differs (listed, NOT changed)      : ${differs.length} column(s)`);
+    console.log('═'.repeat(W) + '\n');
+  };
+
+  if (differs.length) {
+    console.log('\n  Stored value differs from the parsed one (left unchanged):');
+    for (const d of differs) console.log(`    ReportID ${d.ReportID}  ${d.col}: stored "${d.stored}"  parsed "${d.next}"`);
+  }
+
   // ── Dry-run ────────────────────────────────────────────────────────────────
   if (argv['dry-run']) {
-    const W = 72;
-    console.log('\n' + '═'.repeat(W));
-    console.log('  DRY-RUN — extracted values');
-    console.log('═'.repeat(W));
-    for (const { ReportID, fields } of extracted) {
-      console.log(`\n  ReportID: ${ReportID}`);
-      for (const [k, v] of Object.entries(fields)) {
-        if (v !== null) console.log(`    ${k.padEnd(30)} : ${v}`);
-      }
-    }
-    console.log('\n' + '─'.repeat(W));
-    console.log(`  Would update: ${extracted.length} reports`);
-    console.log('═'.repeat(W) + '\n');
-    console.log('  Run with --write to commit.\n');
+    for (const { ReportID, fill } of toFill)
+      console.log(`  would fill ReportID ${ReportID}: ${Object.entries(fill).map(([k, v]) => `${k}=${v}`).join('  ')}`);
+    summary(null);
+    console.log('  No data was written. Run with --write to commit.\n');
     await conn.end();
     return;
   }
 
-  // ── Write ──────────────────────────────────────────────────────────────────
+  // ── Write (fill-only; the SQL also re-checks each column is still empty) ──
   let updated = 0, errors = 0;
   const PROGRESS = 100;
-
-  for (let i = 0; i < extracted.length; i++) {
-    const { ReportID, fields } = extracted[i];
+  for (let i = 0; i < toFill.length; i++) {
+    const { ReportID, fill } = toFill[i];
+    const { sql, values } = fillUpdateSql('reports', 'ReportID', fill, NUMERIC_COLS);
     try {
-      await conn.execute(
-        `UPDATE reports SET
-           fluoroscopy_time_raw     = ?,
-           fluoroscopy_time_unit    = ?,
-           fluoroscopy_time_minutes = ?,
-           fluoroscopy_dose_raw     = ?,
-           fluoroscopy_dose_value   = ?,
-           fluoroscopy_dose_unit    = ?
-         WHERE ReportID = ?`,
-        [
-          fields.fluoroscopy_time_raw,
-          fields.fluoroscopy_time_unit,
-          fields.fluoroscopy_time_minutes,
-          fields.fluoroscopy_dose_raw,
-          fields.fluoroscopy_dose_value,
-          fields.fluoroscopy_dose_unit,
-          ReportID,
-        ]
-      );
+      await conn.execute(sql, [...values, ReportID]);
       updated++;
     } catch(e) {
       errors++;
       console.error(`\n[ERROR] ReportID ${ReportID}: ${e.message}`);
     }
-
-    if ((i + 1) % PROGRESS === 0 || i + 1 === extracted.length)
-      process.stdout.write(`  ${i + 1}/${extracted.length} — updated: ${updated}  errors: ${errors}\r`);
+    if ((i + 1) % PROGRESS === 0 || i + 1 === toFill.length)
+      process.stdout.write(`  ${i + 1}/${toFill.length} — filled: ${updated}  errors: ${errors}\r`);
   }
 
   await conn.end();
   console.log('');
-
-  const W = 72;
-  console.log('\n' + '═'.repeat(W));
-  console.log('  FLUOROSCOPY EXTRACTION COMPLETE');
-  console.log('─'.repeat(W));
-  console.log(`  Reports processed : ${reports.length}`);
-  console.log(`  Reports updated   : ${updated}`);
-  if (errors) console.log(`  Errors            : ${errors}`);
-  console.log('═'.repeat(W) + '\n');
+  summary(updated);
+  if (errors) console.log(`  Errors: ${errors}\n`);
 }
 
 if (require.main === module) main().catch(err => { console.error('\n[FATAL]', err.message); process.exit(1); });

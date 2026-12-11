@@ -7,7 +7,8 @@ export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
 
 export async function POST(req: NextRequest) {
-    if (process.env.ALLOW_PASSWORD_LOGIN !== 'true') {
+    // Development only: production always uses Emory SSO, whatever .env says.
+    if (process.env.NODE_ENV === 'production' || process.env.ALLOW_PASSWORD_LOGIN !== 'true') {
         return NextResponse.json({ success: false, message: 'Use Emory SSO to sign in.' }, { status: 403 });
     }
 
